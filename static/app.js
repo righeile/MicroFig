@@ -22,6 +22,8 @@ const S = {
     insetColor: '#ffffff', insetStroke: 1.5, insetBorder: true,
     mono: 'none', monoColor: '#ffffff',
     bg: '#ffffff', bgTransparent: false,
+    showProfiles: true, profNormalize: true,   // line profiles: the plot cell, 0..1 per channel
+    sameScale: false,   // one µm per figure unit across images (overviews, and cut-outs apart)
   },
   scale: {
     on: true, len: 20, auto: true, lenInset: 5, autoInset: true,
@@ -36,14 +38,21 @@ const S = {
     rowColor: '#000000', rowItalic: false,
     figTitle: '', figTitleSize: 14, figTitleColor: '#000000',
     letters: 'none', letterSize: 13, titleFirstOnly: false,
+    stampInPanel: false,
+    cbar: false, cbarChannel: '', cbarTitle: '',   // color bar; channel '' = first color scale
+    cbarImage: '',   // imageKey of the image whose channel was picked under 'for'
   },
   exp: { widthMm: 180, dpi: 300, upsample: false, name: 'figure', dir: '', format: 'svg' },
   src: { zMode: 'max', zIndex: 0, t: 0, scene: 0, previewMax: 1000 },
   textOffsets: {},   // label key -> {dx, dy, rot}: hand placement, survives a relayout
-  tool: 'select', zoom: 1, showGuides: true,
+  // the Annotate tool's next mark; picking a mark loads its own style here
+  mark: { kind: 'arrow', color: '#ffffff', width: 1.5, size: 12, text: 'text', insets: true },
+  tool: 'select', zoom: 1, showGuides: true, showClipped: false,
 };
 
 let selText = null;  // key of the label picked up by the last click
+let selMark = null;  // the mark (an entry of some img.marks) picked with Select
+let selProfile = null;  // the image whose profile line is picked with Select
 
 const $ = (id) => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -78,10 +87,10 @@ async function jpost(url, body) {
 // ============================================================ image plumbing
 const planes = new Map();      // `${imgId}:${ch}` -> {data:Uint16Array, w, h, factor}
 
-async function loadPlane(imgId, ch) {
-  const key = `${imgId}:${ch}`;
+async function loadPlane(imgId, ch, op) {
+  const key = `${imgId}:${ch}${op ? ':' + op : ''}`;
   if (planes.has(key)) return planes.get(key);
-  const r = await fetch(`/api/image/${imgId}/plane/${ch}?max=${S.src.previewMax}`);
+  const r = await fetch(`/api/image/${imgId}/plane/${ch}?max=${S.src.previewMax}${op ? '&op=' + op : ''}`);
   if (!r.ok) throw new Error('plane fetch failed');
   const buf = await r.arrayBuffer();
   const rec = {
@@ -101,10 +110,18 @@ async function ensurePlanes(img) {
   const jobs = [];
   for (let c = 0; c < img.meta.n_channels; c++) jobs.push(loadPlane(img.id, c));
   await Promise.all(jobs);
+  // show clipped reads the server's max/min-reduced planes: its mean downsample
+  // would already have averaged a lone clipped pixel away
+  if (S.showClipped && planes.get(`${img.id}:0`).factor > 1) {
+    const ext = [];
+    for (let c = 0; c < img.meta.n_channels; c++) ext.push(loadPlane(img.id, c, 'max'), loadPlane(img.id, c, 'min'));
+    await Promise.all(ext);
+  }
 }
 
+// a ratio image always keeps its own levels: its one channel is nothing like channel 0
 function chanSettings(img) {
-  return (S.perImageLevels && img && img.levels) ? img.levels : S.channels;
+  return (img && img.levels && (S.perImageLevels || img.meta.value_scale)) ? img.levels : S.channels;
 }
 
 function visibleChannels(img) {
@@ -112,9 +129,14 @@ function visibleChannels(img) {
 }
 
 // ------------------------------------------------------- composite LUT cache
+/* Color scales (fire, viridis, ...): 256 [r, g, b] rows each, static/luts.json --
+   the same file render.py reads.  A channel with `lut` set draws in it instead of
+   its color; until the file has arrived it draws in its color. */
+let LUTS = {};
 const lutCache = new Map();
 function lutFor(c) {
-  const key = `${c.color}|${c.black}|${c.white}|${c.gamma}|${c.gain}`;
+  const tab = c.lut && LUTS[c.lut];
+  const key = `${tab ? c.lut : c.color}|${c.black}|${c.white}|${c.gamma}|${c.gain}`;
   let l = lutCache.get(key);
   if (l) return l;
   const N = 65536, R = new Uint8Array(N), G = new Uint8Array(N), B = new Uint8Array(N);
@@ -131,9 +153,10 @@ function lutFor(c) {
     t = t < 0 ? 0 : t > 1 ? 1 : t;
     if (invGamma !== 1) t = Math.pow(t, invGamma);
     if (gain !== 1) { t *= gain; if (t > 1) t = 1; }
+    if (tab) { const row = tab[Math.floor(t * 255 + 0.5)]; R[v] = row[0]; G[v] = row[1]; B[v] = row[2]; }
     // +0.5 because a Uint8Array store truncates while render.py rounds; without it
     // every preview pixel sits up to one level below the exported one
-    R[v] = t * cr + 0.5; G[v] = t * cg + 0.5; B[v] = t * cb + 0.5;
+    else { R[v] = t * cr + 0.5; G[v] = t * cg + 0.5; B[v] = t * cb + 0.5; }
     // ponytail: little-endian byte order, as every machine this runs on is
     P[v] = (255 << 24 | B[v] << 16 | G[v] << 8 | R[v]) >>> 0;
   }
@@ -153,7 +176,9 @@ function lutFor(c) {
    composites, so this moves the preview towards the export, not away from it. */
 const mips = new Map();               // `${imgId}:${ch}:${k}` -> {data, w, h}
 
-function reduceHalf(data, w, h) {
+// op 'max' / 'min' keeps the extreme of each 2x2 block instead of the mean:
+// the levels that show clipped pixels read, so a lone clipped pixel survives
+function reduceHalf(data, w, h, op) {
   const nw = Math.max(1, w >> 1), nh = Math.max(1, h >> 1);
   const out = new Uint16Array(nw * nh);
   const dy = h > 1 ? w : 0, dx = w > 1 ? 1 : 0;
@@ -161,21 +186,24 @@ function reduceHalf(data, w, h) {
     const r0 = (y << 1) * w, r1 = r0 + dy;
     for (let x = 0, i = y * nw; x < nw; x++, i++) {
       const c0 = x << 1, c1 = c0 + dx;
-      out[i] = (data[r0 + c0] + data[r0 + c1] + data[r1 + c0] + data[r1 + c1] + 2) >> 2;
+      const a = data[r0 + c0], b = data[r0 + c1], c = data[r1 + c0], d = data[r1 + c1];
+      out[i] = op === 'max' ? Math.max(a, b, c, d) : op === 'min' ? Math.min(a, b, c, d)
+             : (a + b + c + d + 2) >> 2;
     }
   }
   return { data: out, w: nw, h: nh };
 }
 
-function planeLevel(imgId, ch, k) {
-  const base = planes.get(`${imgId}:${ch}`);
+function planeLevel(imgId, ch, k, op) {
+  let base = planes.get(`${imgId}:${ch}`);
+  if (op && base && base.factor > 1) base = planes.get(`${imgId}:${ch}:${op}`);
   if (!base || k <= 1) return base || null;
-  const key = `${imgId}:${ch}:${k}`;
+  const key = `${imgId}:${ch}:${k}${op ? ':' + op : ''}`;
   let m = mips.get(key);
   if (!m) {
-    const prev = planeLevel(imgId, ch, k >> 1);
+    const prev = planeLevel(imgId, ch, k >> 1, op);
     if (!prev) return null;
-    m = reduceHalf(prev.data, prev.w, prev.h);
+    m = reduceHalf(prev.data, prev.w, prev.h, op);
     mips.set(key, m);
   }
   return m;
@@ -191,8 +219,8 @@ const COMP_CACHE_MAX_N = 240;
 const TILE_GRID = 32;
 
 function compKey(img, chList, k, x0, y0, tw, th) {
-  const sig = chList.map(c => `${c.index}:${c.color}:${c.black}:${c.white}:${c.gamma}:${c.gain}`).join(',');
-  return `${img.id}|${sig}|${S.blend}|${S.invert}|${k}|${x0},${y0},${tw},${th}`;
+  const sig = chList.map(c => `${c.index}:${c.color}:${c.lut || ''}:${c.black}:${c.white}:${c.gamma}:${c.gain}`).join(',');
+  return `${img.id}|${sig}|${S.blend}|${S.invert}|${k}|${x0},${y0},${tw},${th}${S.showClipped ? '|clip' : ''}`;
 }
 
 /* Cut tw x th out of a plane at (x0, y0), zero outside it -- the same zero
@@ -260,20 +288,46 @@ function compositeTile(img, chList, k, x0, y0, tw, th) {
   const hit = takeTile(key);
   if (hit) return hit;
 
-  const ds = [], ls = [];
+  const ds = [], ls = [], cs = [];
   for (const c of chList) {
     const lvl = planeLevel(img.id, c.index, k);
     if (!lvl) continue;
-    ds.push(tileFrom(lvl, x0, y0, tw, th)); ls.push(lutFor(c));
+    ds.push(tileFrom(lvl, x0, y0, tw, th)); ls.push(lutFor(c)); cs.push(c);
   }
   const tile = document.createElement('canvas');
   tile.width = tw; tile.height = th;
   const ctx = tile.getContext('2d', { willReadFrequently: false });
   const id = ctx.createImageData(tw, th);
   compositePixels(ds, ls, tw * th, S.blend, S.invert, id.data);
+  if (S.showClipped) {
+    // ponytail: until ensurePlanes has fetched the max/min planes, the mean level stands in
+    const ext = (op) => cs.map((c, i) => { const l = planeLevel(img.id, c.index, k, op); return l ? tileFrom(l, x0, y0, tw, th) : ds[i]; });
+    markClipped(ext('max'), ext('min'), cs, tw * th, id.data);
+  }
   ctx.putImageData(id, 0, 0);
 
   return cacheTile(key, tile);
+}
+
+/* "show clipped" (preview only): red where any channel is at or above its white
+   point, blue where every channel is below its black point (a black point of 0
+   clips nothing, so a dark background is not painted blue).  hi / lo are
+   tiles of the max- and min-reduced levels (down from the server's max/min
+   planes when it downsampled), so a block turns red if any one of its
+   full-resolution pixels is clipped -- not averaged away.
+   ponytail: the raw white point, so gain > 1 saturates before the red starts. */
+function markClipped(hi, lo, cs, n, out) {
+  const o32 = new Uint32Array(out.buffer, out.byteOffset, n), m = cs.length;
+  const wh = cs.map(c => +c.white), bl = cs.map(c => +c.black);
+  for (let i = 0; i < n; i++) {
+    let over = false, under = m > 0;
+    for (let ci = 0; ci < m; ci++) {
+      if (hi[ci][i] >= wh[ci]) over = true;
+      if (lo[ci][i] >= bl[ci]) under = false;   // at the black point is still black, not clipped
+    }
+    if (over) o32[i] = 0xff0000ff;          // RGBA bytes, little-endian: red
+    else if (under) o32[i] = 0xffff0000;    // blue
+  }
 }
 
 /* A hit moves back to the end of the Map, so the entry cacheTile drops is the
@@ -424,6 +478,15 @@ function niceBar(umWide, frac) {
   return best;
 }
 
+// the scale bar a panel gets, in µm; null when its image has no pixel size
+function barUmOf(p) {
+  const px = pixelSizeOf(p.img), SC = S.scale;
+  if (!px) return null;
+  const umWide = cellSource(p.img, p.cell).w * px;
+  return p.cell.source === 'inset' ? (SC.autoInset ? niceBar(umWide, 0.3) : SC.lenInset)
+                                   : (SC.auto ? niceBar(umWide, 0.25) : SC.len);
+}
+
 /* ---- which channels apply where ----
    visible  = used at all
    inMerge  = contributes to a merge composite
@@ -493,11 +556,13 @@ function cellSource(img, cell) {
 
 /* ---- resolve the whole figure into placed rectangles ----
    Each image becomes a self-contained block; blocks are tiled into a grid of
-   L.gridCols columns, so "design one cell, repeat it" works for every template. */
-function computeLayout() {
+   L.gridCols columns, so "design one cell, repeat it" works for every template.
+   refImgs: the images same scale measures against (batch export: every image
+   of the batch, though one is laid out at a time); default the figure's own. */
+function computeLayout(refImgs) {
   const L = S.layout, LB = S.labels;
   const imgs = figureImages();
-  const out = { width: 0, height: 0, panels: [], rows: [], headerCells: [] };
+  const out = { width: 0, height: 0, panels: [], rows: [], headerCells: [], profiles: [] };
   if (!imgs.length) { out.width = 400; out.height = 200; return out; }
 
   const pad = L.outerPad, gap = L.gap, H = L.panelSize;
@@ -509,13 +574,34 @@ function computeLayout() {
   const cols = Math.max(1, Math.round(L.gridCols) || 1);
   // blank = derived from the gap; set to match a layout drawn elsewhere (an .ai)
   const colGap = L.colGap ?? gap * 3, rowGap = L.rowGap ?? gap * 2;
-  const aspect = (img, cell) => { const s = cellSource(img, cell); return s.w / s.h; };
+  const aspect = (img, cell) => {
+    if (cell.kind === 'profile') return PROF_ASPECT;
+    const s = cellSource(img, cell); return s.w / s.h;
+  };
+  /* Same scale across images: every overview shows one µm per figure unit, every
+     cut-out another.  The largest physical height of each kind keeps the slot
+     height; the rest shrink inside their slot.  No pixel size: kept at full size.
+     ponytail: rows and columns keep their slot size, so a small image leaves room around it. */
+  const umH = (img, cell) => (pixelSizeOf(img) || 0) * cellSource(img, cell).h;
+  const ref = { full: 0, inset: 0 };
+  if (L.sameScale) (refImgs || imgs).forEach(img => cellsForImage(img).flat().forEach(c => {
+    if (c) ref[c.source] = Math.max(ref[c.source], umH(img, c));
+  }));
+  const shrink = (img, cell) => (cell.kind !== 'profile' && ref[cell.source] && umH(img, cell))
+    ? umH(img, cell) / ref[cell.source] : 1;
+  const natW = (img, cell, h) => h * shrink(img, cell) * aspect(img, cell);
+  out.unscaled = L.sameScale ? imgs.filter(i => !pixelSizeOf(i)) : [];
+  // a line profile is one more cell, after every other column (row, in images as columns)
+  const profCell = (img) => ({ imageId: img.id, kind: 'profile', source: 'full', insetIndex: 0, title: 'Profile' });
+  // a first line grows the figure only once it is let go: the centered canvas would slide under the drag
+  const hasProf = (img) => L.showProfiles && !!img.profile &&
+    !(typeof drag !== 'undefined' && drag && drag.mode === 'draw-prof' && drag.img === img && !drag.prev);
   /* A panel never stretches what it shows.  The grid hands out a slot; the panel
      takes its own source aspect inside it and sits centered, so a cut-out that is
      no longer square comes out as a rectangle rather than a squashed square. */
   const fit = (img, cell, x, y, slotW, slotH) => {
-    const a = aspect(img, cell);
-    let w = slotH * a, h = slotH;
+    const a = aspect(img, cell), k = shrink(img, cell);
+    let w = slotH * k * a, h = slotH * k;
     if (w > slotW + 1e-6) { w = slotW; h = slotW / a; }
     return { x: x + (slotW - w) / 2, y: y + (slotH - h) / 2, w, h };
   };
@@ -523,9 +609,11 @@ function computeLayout() {
   // ---- images as columns: a single shared grid rather than per-image blocks ----
   if (L.template === 'channels_columns') {
     const grid = imgs.map(img => cellsForImage(img)[0]);
+    const nBase = Math.max(...grid.map(g => g.length));
+    grid.forEach((g, ci) => { if (hasProf(imgs[ci])) { while (g.length < nBase) g.push(null); g.push(profCell(imgs[ci])); } });
     const nRows = Math.max(...grid.map(g => g.length));
-    const cw = grid.map((cells, ci) => {
-      let w = 0; cells.forEach(c => { if (c) w = Math.max(w, H * aspect(imgs[ci], c)); });
+    const cw = grid.map((cells, ci) => {      // the profile takes the column's width, not its own
+      let w = 0; cells.forEach(c => { if (c && c.kind !== 'profile') w = Math.max(w, natW(imgs[ci], c, H)); });
       return w;
     });
     let x = pad + gutter;
@@ -533,6 +621,7 @@ function computeLayout() {
       cells.forEach((cell, ri) => {
         if (!cell) return;
         const b = fit(imgs[ci], cell, x, top0 + ri * (H + gap), cw[ci], H);
+        if (cell.kind === 'profile') { out.profiles.push({ img: imgs[ci], x: b.x, y: b.y, w: b.w, h: b.h }); return; }
         out.panels.push({ img: imgs[ci], cell, x: b.x, y: b.y, w: b.w, h: b.h,
                           row: ri, subrow: 0, col: ci,
                           first: ci === 0, last: ci === grid.length - 1 });
@@ -561,13 +650,18 @@ function computeLayout() {
     const insetH = (H - (n - 1) * gap) / n;
     let mergeW = 0, insetW = 0;
     imgs.forEach(img => {
-      mergeW = Math.max(mergeW, H * aspect(img, { source: 'full' }));
-      insetW = Math.max(insetW, insetH * aspect(img, { source: 'inset', insetIndex: 0 }));
+      mergeW = Math.max(mergeW, natW(img, { source: 'full' }, H));
+      insetW = Math.max(insetW, natW(img, { source: 'inset', insetIndex: 0 }, insetH));
     });
-    blockW = mergeW + gap + insetW;
+    const profW = imgs.some(hasProf) ? H * PROF_ASPECT : 0;
+    blockW = mergeW + gap + insetW + (profW ? gap + profW : 0);
     blockH = H;
     place = (img, rows, bx, by, bi) => {
       const cells = rows[0];
+      if (hasProf(img)) {
+        const b = fit(img, profCell(img), bx + mergeW + gap + insetW + gap, by, profW, H);
+        out.profiles.push({ img, x: b.x, y: b.y, w: b.w, h: b.h });
+      }
       const m = fit(img, cells[0], bx, by, mergeW, H);
       out.panels.push({ img, cell: cells[0], x: m.x, y: m.y, w: m.w, h: m.h,
                         row: bi, subrow: 0, col: 0, first: true, last: false });
@@ -579,10 +673,16 @@ function computeLayout() {
       });
     };
   } else {
+    const nBase = Math.max(...blocks.map(b => Math.max(...b.map(r => r.length))));
+    blocks.forEach((b, bi) => {
+      if (!hasProf(imgs[bi])) return;
+      while (b[0].length < nBase) b[0].push(null);
+      b[0].push(profCell(imgs[bi]));
+    });
     const nCols = Math.max(...blocks.map(b => Math.max(...b.map(r => r.length))));
     colW = new Array(nCols).fill(0);
     blocks.forEach((rows, bi) => rows.forEach(cells => cells.forEach((cell, ci) => {
-      if (cell) colW[ci] = Math.max(colW[ci], H * aspect(imgs[bi], cell));
+      if (cell) colW[ci] = Math.max(colW[ci], natW(imgs[bi], cell, H));
     })));
     colX = []; let acc = 0;
     for (let c = 0; c < nCols; c++) { colX.push(acc); acc += colW[c] + gap; }
@@ -595,6 +695,7 @@ function computeLayout() {
         cells.forEach((cell, ci) => {
           if (!cell) return;
           const b = fit(img, cell, bx + colX[ci], rowY, colW[ci], H);
+          if (cell.kind === 'profile') { out.profiles.push({ img, x: b.x, y: b.y, w: b.w, h: b.h }); return; }
           out.panels.push({ img, cell, x: b.x, y: b.y, w: b.w, h: b.h,
                             row: bi, subrow: ri, col: ci,
                             first: ci === 0 && ri === 0, last: ci === cells.length - 1 });
@@ -633,7 +734,7 @@ function computeLayout() {
 // ============================================================== render plan
 function chanSpec(img, c) {
   return { index: c.index, color: c.color, black: +c.black, white: +c.white,
-           gamma: +c.gamma, gain: +c.gain };
+           gamma: +c.gamma, gain: +c.gain, ...(c.lut ? { lut: c.lut } : {}) };
 }
 
 function monoApplies(cell) {
@@ -701,9 +802,208 @@ function setLabelOffset(key, patch) {
   labelPeers(key).forEach(k => Object.assign(labelOffset(k), patch));
 }
 
-function buildPlan() {
+/* ---- marks ----
+   An arrow, arrowhead, asterisk, text, box or ellipse belongs to its image, in the
+   source pixels the crop and cut-outs use: {kind, x, y, x2, y2, color, width, size,
+   text, insets}.  (x, y)-(x2, y2) is the drag -- tail to tip, or the box's corners.
+   Each panel showing the spot draws it there, line width and size in figure units
+   so a cut-out does not fatten it; not at all when the anchor (tip, center, the
+   point) is outside the panel, and clipped to the panel otherwise. */
+function toPanel(p, src, x, y) {
+  return [p.x + (x - src.x) / src.w * p.w, p.y + (y - src.y) / src.h * p.h];
+}
+function markItems(m, p, src) {
+  if (m.insets === false && p.cell.source === 'inset') return [];
+  const tip = m.kind === 'arrow' || m.kind === 'head', box = m.kind === 'box' || m.kind === 'ellipse';
+  const ax = box ? (m.x + m.x2) / 2 : tip ? m.x2 : m.x, ay = box ? (m.y + m.y2) / 2 : tip ? m.y2 : m.y;
+  if (ax < src.x || ax > src.x + src.w || ay < src.y || ay > src.y + src.h) return [];
+  const [x1, y1] = toPanel(p, src, m.x, m.y), [x2, y2] = toPanel(p, src, m.x2, m.y2);
+  const s = +m.size || 12, col = m.color || '#ffffff';
+  const clip = { x: p.x, y: p.y, w: p.w, h: p.h };
+  const base = { stroke: col, stroke_width: +m.width || 1, clip };
+  const line = (ax, ay, bx, by) => Object.assign({ type: 'line', x1: ax, y1: ay, x2: bx, y2: by }, base);
+  if (tip) {
+    let dx = x2 - x1, dy = y2 - y1, L = Math.hypot(dx, dy);
+    // no drag (snapped to zero length at mouseup, so every panel agrees): point down-left, from three sizes out
+    const click = m.x === m.x2 && m.y === m.y2;
+    if (click) { dx = -1; dy = 1; L = Math.SQRT2; }
+    const ux = dx / L, uy = dy / L, bx = x2 - ux * s, by = y2 - uy * s, hw = s * 0.4;
+    const head = { type: 'poly', closed: true, fill: col, stroke: 'none', stroke_width: 0, clip,
+                   points: [[x2, y2], [bx - uy * hw, by + ux * hw], [bx + uy * hw, by - ux * hw]] };
+    if (m.kind === 'head') return [head];
+    // the shaft stops inside the head, so its square end never shows past the tip
+    return [line(click ? x2 - ux * 3 * s : x1, click ? y2 - uy * 3 * s : y1,
+                 x2 - ux * s * 0.5, y2 - uy * s * 0.5), head];
+  }
+  if (m.kind === 'asterisk')
+    return [90, 30, 150].map(a => {
+      const c = Math.cos(a * Math.PI / 180) * s / 2, d = Math.sin(a * Math.PI / 180) * s / 2;
+      return line(x1 - c, y1 - d, x1 + c, y1 + d);
+    });
+  if (m.kind === 'text')
+    return [{ type: 'text', x: x1, y: y1 + s * 0.355, text: m.text || '', fill: col, size: s,
+              family: S.labels.font, weight: 'normal', anchor: 'middle', baseline: 'alphabetic', clip }];
+  if (m.kind === 'box')
+    return [Object.assign({ type: 'poly', closed: true, fill: 'none',
+                            points: [[x1, y1], [x2, y1], [x2, y2], [x1, y2]] }, base)];
+  if (m.kind === 'ellipse')
+    return [Object.assign({ type: 'ellipse', cx: (x1 + x2) / 2, cy: (y1 + y2) / 2,
+                            rx: Math.abs(x2 - x1) / 2, ry: Math.abs(y2 - y1) / 2, fill: 'none' }, base)];
+  return [];
+}
+
+/* The mark drawn under pt (lastPlan's layout lists where each one landed), near
+   its line rather than anywhere in its box, so a box mark does not swallow clicks. */
+function markAt(pt) {
+  const hits = (lastPlan && lastPlan._layout.marks) || [];
+  const tol = 5 / S.zoom;
+  for (let i = hits.length - 1; i >= 0; i--) {
+    const { m, p, src } = hits[i];
+    if (pt.x < p.x || pt.x > p.x + p.w || pt.y < p.y || pt.y > p.y + p.h) continue;  // the clip hides it there
+    const [x1, y1] = toPanel(p, src, m.x, m.y), [x2, y2] = toPanel(p, src, m.x2, m.y2);
+    const s = +m.size || 12, near = (x, y, r) => Math.hypot(pt.x - x, pt.y - y) <= r;
+    let hit = false;
+    if (m.kind === 'arrow') {
+      const dx = x2 - x1, dy = y2 - y1, L2 = dx * dx + dy * dy || 1;
+      const t = clamp(((pt.x - x1) * dx + (pt.y - y1) * dy) / L2, 0, 1);
+      hit = near(x1 + t * dx, y1 + t * dy, tol) || near(x2, y2, s);
+    } else if (m.kind === 'head') hit = near(x2, y2, s);
+    else if (m.kind === 'asterisk') hit = near(x1, y1, s / 2 + tol);
+    else if (m.kind === 'text')
+      hit = Math.abs(pt.x - x1) <= s * (m.text || '').length * 0.3 + tol && Math.abs(pt.y - y1) <= s * 0.6;
+    else if (m.kind === 'box') {
+      const l = Math.min(x1, x2), r = Math.max(x1, x2), t = Math.min(y1, y2), b = Math.max(y1, y2);
+      const inside = (g) => pt.x >= l - g && pt.x <= r + g && pt.y >= t - g && pt.y <= b + g;
+      hit = inside(tol) && !inside(-tol);
+    } else if (m.kind === 'ellipse') {
+      const rx = Math.max(1, Math.abs(x2 - x1) / 2), ry = Math.max(1, Math.abs(y2 - y1) / 2);
+      const r = Math.hypot((pt.x - (x1 + x2) / 2) / rx, (pt.y - (y1 + y2) / 2) / ry);
+      hit = Math.abs(r - 1) * Math.min(rx, ry) <= tol;
+    }
+    if (hit) return hits[i];
+  }
+  return null;
+}
+
+const MARK_KEYS = ['kind', 'color', 'width', 'size', 'text', 'insets'];
+function pickMark(m) {
+  selMark = m;
+  if (!m) return;
+  MARK_KEYS.forEach(k => { if (m[k] !== undefined) S.mark[k] = m[k]; });
+  MARK_KEYS.forEach(k => { const el = $('mark-' + k); if (el && el._sync) el._sync(); });
+}
+
+/* ---- line profiles ----
+   img.profile = {x1, y1, x2, y2} in the same source pixels as the crop and marks.
+   The line is drawn on the image's overview panels; its values come from the
+   server at full resolution, cached per line, and are plotted -- vector items
+   only -- in one extra cell of the image's block. */
+const PROF_ASPECT = 1.4;
+const profCache = new Map();    // line key -> {promise, data once it has come}
+function profileFetch(img) {
+  const p = img.profile, px = pixelSizeOf(img);
+  const key = JSON.stringify([img.id, img.rotation || 0, px, p.x1, p.y1, p.x2, p.y2]);
+  let e = profCache.get(key);
+  if (!e) {
+    if (profCache.size > 64) profCache.clear();   // ponytail: drop all, an LRU if lines get many
+    e = {};
+    e.promise = jpost(`/api/image/${img.id}/profile`, {
+      x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2, rotation: img.rotation || 0, pixel_size: px,
+      n: Math.min(4096, Math.ceil(Math.hypot(p.x2 - p.x1, p.y2 - p.y1)) + 1),   // a sample per pixel
+    }).then(d => {
+      if (d.error) throw new Error(d.error);
+      e.data = d; refresh(true); return d;
+    });
+    e.promise.catch(err => { profCache.delete(key); status('profile: ' + err.message); });   // the next redraw asks again
+    profCache.set(key, e);
+  }
+  return e;
+}
+// the line on an overview panel, thin, in the cut-out color, with a tick across each end
+function profileLineItems(pr, p, src) {
+  const [x1, y1] = toPanel(p, src, pr.x1, pr.y1), [x2, y2] = toPanel(p, src, pr.x2, pr.y2);
+  const L = Math.hypot(x2 - x1, y2 - y1) || 1, nx = -(y2 - y1) / L * 3, ny = (x2 - x1) / L * 3;
+  const clip = { x: p.x, y: p.y, w: p.w, h: p.h };
+  const line = (ax, ay, bx, by) => ({ type: 'line', x1: ax, y1: ay, x2: bx, y2: by,
+                                      stroke: S.layout.insetColor, stroke_width: 1, clip });
+  return [line(x1, y1, x2, y2), line(x1 - nx, y1 - ny, x1 + nx, y1 + ny), line(x2 - nx, y2 - ny, x2 + nx, y2 + ny)];
+}
+// the profile line under pt: end 1 or 2 near an end, 0 along it
+function profileAt(pt) {
+  const hits = (lastPlan && lastPlan._layout.profLines) || [], tol = 5 / S.zoom;
+  for (let i = hits.length - 1; i >= 0; i--) {
+    const { img, p, src } = hits[i], pr = img.profile;
+    // the line is clipped to its panel, so a part outside it is not there to grab
+    if (pt.x < p.x || pt.x > p.x + p.w || pt.y < p.y || pt.y > p.y + p.h) continue;
+    const [x1, y1] = toPanel(p, src, pr.x1, pr.y1), [x2, y2] = toPanel(p, src, pr.x2, pr.y2);
+    const near = (x, y) => Math.hypot(pt.x - x, pt.y - y) <= tol;
+    if (near(x1, y1)) return Object.assign({ end: 1 }, hits[i]);
+    if (near(x2, y2)) return Object.assign({ end: 2 }, hits[i]);
+    const dx = x2 - x1, dy = y2 - y1, t = clamp(((pt.x - x1) * dx + (pt.y - y1) * dy) / (dx * dx + dy * dy || 1), 0, 1);
+    if (near(x1 + t * dx, y1 + t * dy)) return Object.assign({ end: 0 }, hits[i]);
+  }
+  return null;
+}
+function niceStep(r) {
+  const p = 10 ** Math.floor(Math.log10(r > 0 ? r : 1)), m = (r > 0 ? r : 1) / p;
+  return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
+}
+// a color-scale channel plots in its scale's color at 70 %
+function profileChans(img) {
+  const hex = (rgb) => '#' + rgb.map(v => v.toString(16).padStart(2, '0')).join('');
+  return chansAll(img).map(c => ({ index: c.index,
+    color: c.lut && LUTS[c.lut] ? hex(LUTS[c.lut][Math.floor(0.7 * 255 + 0.5)]) : c.color }));
+}
+/* The plot in box b: axes, ticks at nice steps, one polyline per channel.
+   d = the server's {distance, unit, values[channel]}; o = {normalize, color,
+   font, size, vs (value_scale)}.  Widths of labels are estimated (0.6 em). */
+function profileItems(b, d, chans, o) {
+  const s = o.size, col = o.color, n = d.distance.length, xMax = d.distance[n - 1] || 1;
+  const ys = chans.map(c => (d.values[c.index] || []).map(v => v / (o.vs || 1))).map(v => {
+    if (!o.normalize) return v;
+    const lo = Math.min(...v), hi = Math.max(...v);
+    return v.map(u => (hi > lo ? (u - lo) / (hi - lo) : 0));
+  });
+  const top = o.normalize ? 1 : Math.max(0, ...ys.map(v => Math.max(0, ...v))) || 1;
+  const ty = niceStep(top / 4), yHi = o.normalize ? 1 : Math.ceil(top / ty - 1e-9) * ty, tx = niceStep(xMax / 4);
+  const yt = [], xt = [];
+  for (let i = 0; i * ty <= yHi + 1e-9; i++) yt.push(i * ty);
+  for (let i = 0; i * tx <= xMax + 1e-9; i++) xt.push(i * tx);
+  const wOf = (v) => formatNum(v).length * s * 0.6;
+  const x0 = b.x + s * 1.2 + Math.max(...yt.map(wOf)) + 5, x1 = b.x + b.w - wOf(xt[xt.length - 1]) / 2 - 2;
+  const y0 = b.y + s * 0.6, y1 = b.y + b.h - s * 2.2 - 4;
+  const X = (v) => x0 + v / xMax * (x1 - x0), Y = (v) => y1 - v / yHi * (y1 - y0);
+  const line = (ax, ay, bx, by) => ({ type: 'line', x1: ax, y1: ay, x2: bx, y2: by, stroke: col, stroke_width: 0.75 });
+  const text = (x, y, t, anchor, baseline, rotate) => ({ type: 'text', x, y, text: t, fill: col, size: s,
+    family: o.font, weight: 'normal', anchor, baseline, ...(rotate ? { rotate } : {}) });
+  const out = [line(x0, y0, x0, y1), line(x0, y1, x1, y1)];
+  xt.forEach(v => out.push(line(X(v), y1, X(v), y1 + 3), text(X(v), y1 + 4 + s * 0.8, formatNum(v), 'middle', 'alphabetic')));
+  yt.forEach(v => out.push(line(x0 - 3, Y(v), x0, Y(v)), text(x0 - 5, Y(v), formatNum(v), 'end', 'middle')));
+  out.push(text((x0 + x1) / 2, b.y + b.h - s * 0.25, `distance (${d.unit})`, 'middle', 'alphabetic'));
+  out.push(text(b.x + s * 0.8, (y0 + y1) / 2, o.normalize ? 'normalized' : 'intensity', 'middle', 'alphabetic', -90));
+  chans.forEach((c, i) => out.push({ type: 'poly', closed: false, fill: 'none', stroke: c.color, stroke_width: 1,
+                                     points: ys[i].map((v, k) => [X(d.distance[k]), Y(v)]) }));
+  return out;
+}
+async function downloadProfileCsv() {
+  const img = activeImage();
+  if (!img || !img.profile) { status('draw a line with the Profile tool (P) first'); return; }
+  const d = await profileFetch(img).promise.catch(() => null);
+  if (!d) return;
+  const vs = img.meta.value_scale || 1, names = chanSettings(img);
+  const head = [`distance (${d.unit})`].concat(d.values.map((_, c) => {
+    const nm = (names.find(x => x.index === c) || {}).name || `channel ${c + 1}`;
+    return /[",\n]/.test(nm) ? `"${nm.replace(/"/g, '""')}"` : nm;
+  }));
+  const rows = d.distance.map((x, k) => [x].concat(d.values.map(v => v[k] / vs)).join(','));
+  const name = img.meta.name.replace(/\.[^.]+$/, '').replace(/\.ome$/i, '') + '_profile.csv';
+  downloadText([head.join(',')].concat(rows).join('\n') + '\n', name);
+  status(`saved ${name}`);
+}
+
+function buildPlan(refImgs) {
   const L = S.layout, LB = S.labels, SC = S.scale;
-  const lay = computeLayout();
+  const lay = computeLayout(refImgs);
   const items = [];
   const bg = L.bgTransparent ? 'none' : L.bg;
   const fontFamily = LB.font;
@@ -752,6 +1052,7 @@ function buildPlan() {
   }
 
   // panels + overlays
+  const barTL = new Set(SC.on && SC.corner === 'tl' ? pickScalebarPanels(lay) : []);
   lay.panels.forEach(p => {
     const img = p.img, cell = p.cell, src = cellSource(img, cell);
     items.push({
@@ -783,11 +1084,21 @@ function buildPlan() {
                    weight: LB.titleBold ? 'bold' : 'normal', anchor: 'start',
                    baseline: 'alphabetic' }));
     }
-    if (rowMode === 'inside' && p.first) {
+    if ((rowMode === 'inside' || rowMode === 'inside_top') && p.first) {
       items.push(textItem(`ri/${img.id}`,
-                 { type: 'text', x: p.x + 6, y: p.y + p.h - 6,
+                 { type: 'text', x: p.x + 6,
+                   y: rowMode === 'inside_top' ? p.y + LB.rowSize + 3 : p.y + p.h - 6,
                    text: img.label || img.meta.name, fill: LB.rowColor, size: LB.rowSize,
                    family: fontFamily, italic: LB.rowItalic, weight: 'bold',
+                   anchor: 'start', baseline: 'alphabetic' }));
+    }
+    // a frame's time stamp, in the scale bar caption's color, size and halo
+    const stamp = LB.stampInPanel && cell.source === 'full' && stampText(img.src, img.meta);
+    if (stamp) {
+      items.push(textItem(`ts/${img.id}/${cellKey(cell)}`,
+                 { type: 'text', x: p.x + 6, y: stampY(p, rowMode, barTL.has(p)), text: stamp,
+                   fill: SC.color, stroke: contrastTo(SC.color), stroke_width: 1,
+                   size: SC.labelSize, family: fontFamily, weight: 'normal',
                    anchor: 'start', baseline: 'alphabetic' }));
     }
   });
@@ -817,19 +1128,41 @@ function buildPlan() {
     });
   }
 
+  // marks, on every panel of their image that shows the spot
+  lay.marks = [];
+  lay.panels.forEach(p => {
+    const src = cellSource(p.img, p.cell);
+    (p.img.marks || []).forEach(m => {
+      const its = markItems(m, p, src);
+      if (its.length) { items.push(...its); lay.marks.push({ img: p.img, m, p, src }); }
+    });
+  });
+
+  // line profiles: the line on the overview panels, the plot in the image's extra cell
+  lay.profLines = [];
+  if (L.showProfiles) {
+    lay.panels.forEach(p => {
+      if (!p.img.profile || p.cell.source !== 'full') return;
+      const src = cellSource(p.img, p.cell);
+      items.push(...profileLineItems(p.img.profile, p, src));
+      lay.profLines.push({ img: p.img, p, src });
+    });
+  }
+  lay.profiles.forEach(b => {
+    if (drag && drag.prof === b.img) return;          // read again once the line is let go
+    const e = profileFetch(b.img);
+    if (e.data) items.push(...profileItems(b, e.data, profileChans(b.img),
+      { normalize: L.profNormalize, color: LB.rowColor, font: fontFamily, size: LB.titleSize,
+        vs: b.img.meta.value_scale || 1 }));
+  });
+
   // scale bars
   if (SC.on) {
     const chosen = pickScalebarPanels(lay);
     chosen.forEach(p => {
-      const px = pixelSizeOf(p.img);
-      if (!px) return;
-      const src = cellSource(p.img, p.cell);
-      const isInset = p.cell.source === 'inset';
-      const umWide = src.w * px;
-      const barUm = isInset
-        ? (SC.autoInset ? niceBar(umWide, 0.3) : SC.lenInset)
-        : (SC.auto ? niceBar(umWide, 0.25) : SC.len);
+      const barUm = barUmOf(p);
       if (!barUm || barUm <= 0) return;
+      const umWide = cellSource(p.img, p.cell).w * pixelSizeOf(p.img);
       const barLen = barUm / umWide * p.w;
       const m = SC.margin, th = SC.thick;
       const right = SC.corner.endsWith('r');
@@ -865,11 +1198,64 @@ function buildPlan() {
     });
   }
 
+  // color bar: a strip right of the figure, beside its first panel, ticks at the
+  // black and white points; the figure grows to the right to hold it
+  const cb = LB.cbar && lay.panels.length && cbarSource();
+  if (cb) {
+    const p0 = lay.panels[0], vs = cb.img.meta.value_scale || 1, sz = LB.titleSize;
+    const x = lay.width - L.outerPad + 8, w = 10;
+    items.push({ type: 'gradient', x, y: p0.y, w, h: p0.h, colors: cbarColors(cb.c) });
+    let tw = 0;
+    [[cb.c.white, p0.y, 'cb/hi'], [cb.c.black, p0.y + p0.h, 'cb/lo']].forEach(([v, y, key]) => {
+      const t = formatNum(v / vs);
+      items.push({ type: 'line', x1: x + w, y1: y, x2: x + w + 3, y2: y, stroke: LB.rowColor, stroke_width: 0.75 });
+      items.push(textItem(key, { type: 'text', x: x + w + 5, y, text: t, fill: LB.rowColor, size: sz,
+                   family: fontFamily, weight: 'normal', anchor: 'start', baseline: 'middle' }));
+      tw = Math.max(tw, t.length * sz * 0.6);   // ponytail: estimated width, no font metrics here
+    });
+    let right = x + w + 5 + tw;
+    if (LB.cbarTitle) {
+      items.push(textItem('cbt', { type: 'text', x: right + 4 + sz * 0.8, y: p0.y + p0.h / 2,
+                   text: LB.cbarTitle, fill: LB.rowColor, size: sz, family: fontFamily,
+                   weight: 'normal', anchor: 'middle', baseline: 'alphabetic', rotate: -90 }));
+      right += 4 + sz;
+    }
+    lay.width = right + L.outerPad;
+  }
+
   return {
     width: lay.width, height: lay.height, background: bg, dpi: S.exp.dpi,
     physical_width_mm: S.exp.widthMm, allow_upsample: S.exp.upsample,
     font_family: fontFamily, items, _layout: lay,
   };
+}
+
+/* The color bar's channel: the chosen channel index of the image it was picked
+   on (else the first figure image that has it), or the first color-scale channel. */
+function cbarSource() {
+  const want = S.labels.cbarChannel, imgs = figureImages();
+  const mine = imgs.find(i => imageKey(i.meta.path, i.src) === S.labels.cbarImage);
+  for (const img of mine ? [mine, ...imgs] : imgs)
+    for (const c of chanSettings(img))
+      if (want == null || want === '' ? c.lut : c.index === +want) return { img, c };
+  return null;
+}
+// the strip, white point at the top: lutFor's own colors along black..white
+function cbarColors(c) {
+  const l = lutFor(c), out = [];
+  for (let i = 0; i < 256; i++) {
+    const v = clamp(Math.round(+c.black + (c.white - c.black) * (255 - i) / 255), 0, 65535);
+    const rgb = [l.R[v], l.G[v], l.B[v]];
+    out.push(S.invert ? rgb.map(u => 255 - u) : rgb);
+  }
+  return out;
+}
+function refreshCbarChannels() {
+  const el = $('cbar-channel'), img = activeImage();
+  if (!el) return;
+  el.innerHTML = '<option value="">first color scale</option>' + (img ? chanSettings(img) : [])
+    .map(c => `<option value="${c.index}">${escapeHtml(c.name)}</option>`).join('');
+  if (el._sync) el._sync();
 }
 
 // Rec. 709 luma: picks the halo that makes the bar readable on either background.
@@ -883,7 +1269,7 @@ function formatNum(v) { return (Math.round(v * 100) / 100).toString(); }
 function titleColorOf(cell) {
   if (cell.kind === 'merge') return S.labels.titleColor;
   const c = chanSettings(activeImage()).find(x => x.index === cell.channel);
-  return c ? c.color : S.labels.titleColor;
+  return c && !c.lut ? c.color : S.labels.titleColor;
 }
 
 /* Titles, row labels and the figure title sit on the canvas rather than on an
@@ -978,6 +1364,13 @@ function drawChecker(w, h) {
 }
 
 function drawItem(it) {
+  if (it.clip) {
+    const c = it.clip;
+    cx.save(); cx.beginPath(); cx.rect(c.x, c.y, c.w, c.h); cx.clip();
+    drawItem(Object.assign({}, it, { clip: null }));
+    cx.restore();
+    return;
+  }
   switch (it.type) {
     case 'panel': return drawPanelItem(it);
     case 'rect': {
@@ -1006,8 +1399,40 @@ function drawItem(it) {
       cx.textBaseline = it.baseline === 'middle' || it.baseline === 'central' ? 'middle'
                        : it.baseline === 'hanging' ? 'top' : 'alphabetic';
       if (it.key) recordTextBox(it);
-      if (it.rotate) { cx.translate(it.x, it.y); cx.rotate(it.rotate * Math.PI / 180); cx.fillText(it.text, 0, 0); }
-      else cx.fillText(it.text, it.x, it.y);
+      let tx = it.x, ty = it.y;
+      if (it.rotate) { cx.translate(it.x, it.y); cx.rotate(it.rotate * Math.PI / 180); tx = ty = 0; }
+      // the halo behind the glyph, as the SVG's paint-order="stroke" draws it
+      if (it.stroke && it.stroke !== 'none' && it.stroke_width > 0) {
+        cx.strokeStyle = it.stroke; cx.lineWidth = it.stroke_width; cx.lineJoin = 'round';
+        cx.strokeText(it.text, tx, ty);
+      }
+      cx.fillText(it.text, tx, ty);
+      cx.restore();
+      return;
+    }
+    case 'gradient': {   // a 1-pixel-wide strip, stretched with smoothing as render.py does
+      const g = document.createElement('canvas');
+      g.width = 1; g.height = it.colors.length;
+      const id = g.getContext('2d').createImageData(1, it.colors.length);
+      it.colors.forEach((c, i) => id.data.set([c[0], c[1], c[2], 255], i * 4));
+      g.getContext('2d').putImageData(id, 0, 0);
+      cx.drawImage(g, it.x, it.y, it.w, it.h);
+      return;
+    }
+    case 'poly': case 'ellipse': {
+      cx.save();
+      cx.beginPath();
+      if (it.type === 'ellipse') cx.ellipse(it.cx, it.cy, Math.abs(it.rx), Math.abs(it.ry), 0, 0, 2 * Math.PI);
+      else {
+        it.points.forEach(([x, y], i) => (i ? cx.lineTo(x, y) : cx.moveTo(x, y)));
+        if (it.closed) cx.closePath();
+      }
+      if (it.fill && it.fill !== 'none' && (it.closed || it.type === 'ellipse')) { cx.fillStyle = it.fill; cx.fill(); }
+      if (it.stroke && it.stroke !== 'none' && it.stroke_width > 0) {
+        cx.strokeStyle = it.stroke; cx.lineWidth = it.stroke_width; cx.lineJoin = 'round';
+        cx.setLineDash(it.dash ? it.dash.split(/[\s,]+/).map(Number) : []);
+        cx.stroke();
+      }
       cx.restore();
       return;
     }
@@ -1084,6 +1509,27 @@ function textAt(pt) {
 }
 
 function drawSelection() {
+  ((lastPlan && lastPlan._layout.profLines) || []).filter(h => h.img === selProfile).forEach(({ img, p, src }) => {
+    const pr = img.profile, r = 3 / S.zoom;
+    cx.save();
+    cx.beginPath(); cx.rect(p.x, p.y, p.w, p.h); cx.clip();  // handles clipped like the line
+    cx.fillStyle = 'rgba(255,196,64,.95)';
+    [[pr.x1, pr.y1], [pr.x2, pr.y2]].forEach(([x, y]) => {
+      const [sx, sy] = toPanel(p, src, x, y);
+      cx.fillRect(sx - r, sy - r, 2 * r, 2 * r);
+    });
+    cx.restore();
+  });
+  ((lastPlan && lastPlan._layout.marks) || []).filter(h => h.m === selMark).forEach(({ m, p, src }) => {
+    const [x1, y1] = toPanel(p, src, m.x, m.y), [x2, y2] = toPanel(p, src, m.x2, m.y2);
+    const s = +m.size || 12, padX = m.kind === 'text' ? s * (m.text || '').length * 0.3 : s / 2;
+    cx.strokeStyle = 'rgba(255,196,64,.95)';
+    cx.lineWidth = 1 / S.zoom;
+    cx.setLineDash([3 / S.zoom, 2 / S.zoom]);
+    cx.strokeRect(Math.min(x1, x2) - padX, Math.min(y1, y2) - s / 2,
+                  Math.abs(x2 - x1) + 2 * padX, Math.abs(y2 - y1) + s);
+    cx.setLineDash([]);
+  });
   if (!selText) return;
   const b = textBoxes.find(x => x.key === selText);
   if (!b) return;
@@ -1149,8 +1595,12 @@ function drawGuides(plan) {
 }
 
 const MM_PER_INCH = 25.4;   // matches render.py, so this readout matches the export exactly
+let unscaledSaid = '';   // the last same-scale warning, so a redraw does not repeat it
 function updateStageInfo(plan) {
   const act = activeImage();
+  const un = (plan._layout.unscaled || []).map(i => i.label || i.meta.name).join(', ');
+  if (un !== unscaledSaid && un) status(`same scale: no pixel size for ${un} -- kept at full size`);
+  unscaledSaid = un;
   const mmW = S.exp.widthMm;
   const mmH = plan.width ? mmW * plan.height / plan.width : mmW;
   const pxW = Math.round(mmW / MM_PER_INCH * S.exp.dpi);
@@ -1211,13 +1661,18 @@ function isNuclear(name) {
   return /dapi|hoechst|draq|nucle/i.test(name || '');
 }
 
-function initChannels(meta) {
-  S.channels = meta.channels.map(c => ({
+function chanDefaults(meta) {
+  return meta.channels.map(c => ({
     index: c.index, src: c.name, name: cleanName(c.name), color: c.color,
     black: Math.round(c.lo), white: Math.round(c.hi), gamma: 1, gain: 1,
-    visible: !isTransmitted(c.name), inMerge: true, inInsets: !isNuclear(c.name),
+    // a ratio's name carries its channels' names, "T PMT" included, and is never a stain
+    visible: !!meta.value_scale || !isTransmitted(c.name), inMerge: true, inInsets: !!meta.value_scale || !isNuclear(c.name),
+    ...(meta.value_scale ? { lut: 'fire' } : {}),   // a ratio image starts in a color scale
   }));
 }
+function initChannels(meta) { S.channels = chanDefaults(meta); }
+// the image the shared channels are made from: the first one that is not a ratio
+function baseImage() { return S.images.find(i => !i.meta.value_scale) || S.images[0]; }
 
 // Do the settings fit this image?  Judged on the file's own channel names, not
 // the shown ones, which the user may have renamed.  Settings saved before `src`
@@ -1238,13 +1693,13 @@ function cleanName(n) {
 let histDrag = null;
 function histDragTo(e) {
   if (!histDrag) return;
-  const { hc, c, m, card, ranges, nums, which } = histDrag;
+  const { hc, c, m, card, ranges, nums, which, vs } = histDrag;
   const rect = hc.getBoundingClientRect();
   const val = Math.round(histValAt(m, clamp((e.clientX - rect.left) / rect.width, 0, 1)));
   if (which === 'black') c.black = Math.min(val, c.white - 1);
   else c.white = Math.max(val, c.black + 1);
   const ri = which === 'black' ? 0 : 1;
-  ranges[ri].value = c[which]; nums[ri].value = c[which];
+  ranges[ri].value = c[which]; nums[ri].value = c[which] / vs;
   drawHist(card, c, m); refresh();
 }
 window.addEventListener('mousemove', histDragTo);
@@ -1256,6 +1711,8 @@ function renderChannelCards() {
   const act = activeImage();
   const list = chanSettings(act);
   const meta = act ? act.meta : null;
+  // a ratio image stores ratio x value_scale: black and white are typed and shown as ratios
+  const vs = (meta && meta.value_scale) || 1;
   list.forEach((c, i) => {
     const m = meta && meta.channels[c.index];
     const card = document.createElement('div');
@@ -1263,7 +1720,10 @@ function renderChannelCards() {
     card.innerHTML = `
       <div class="ch-head">
         <input type="checkbox" ${c.visible ? 'checked' : ''} title="show in merge">
-        <input type="color" value="${c.color}">
+        <input type="color" value="${c.color}" ${c.lut ? 'disabled' : ''}>
+        <select class="ch-lut" title="a color scale instead of one color" style="flex:none;width:72px">
+          <option value="">color</option>${Object.keys(LUTS).map(n => `<option${n === c.lut ? ' selected' : ''}>${n}</option>`).join('')}
+        </select>
         <input type="text" value="${escapeHtml(c.name)}" title="channel title shown in the figure">
       </div>
       <div class="ch-scope">
@@ -1273,9 +1733,9 @@ function renderChannelCards() {
       <canvas class="hist" width="260" height="44"></canvas>
       <div class="ch-grid">
         <span>black</span><input type="range" min="0" max="65535" value="${c.black}">
-        <input type="number" value="${c.black}" step="1">
+        <input type="number" value="${c.black / vs}" step="${1 / vs}">
         <span>white</span><input type="range" min="1" max="65535" value="${c.white}">
-        <input type="number" value="${c.white}" step="1">
+        <input type="number" value="${c.white / vs}" step="${1 / vs}">
         <span>gamma</span><input type="range" min="0.2" max="4" step="0.05" value="${c.gamma}">
         <input type="number" value="${c.gamma}" step="0.05">
         <span>gain</span><input type="range" min="0.1" max="6" step="0.05" value="${c.gain}">
@@ -1284,11 +1744,11 @@ function renderChannelCards() {
       <div class="row" style="margin:6px 0 0">
         <button class="btn small auto">Auto</button>
         <button class="btn small full">Full range</button>
-        <span class="dim mono" style="flex:1;text-align:right">${m ? `${Math.round(m.dmin)}–${Math.round(m.dmax)}` : ''}</span>
+        <span class="dim mono" style="flex:1;text-align:right">${m ? `${formatNum(m.dmin / vs)}–${formatNum(m.dmax / vs)}` : ''}</span>
       </div>`;
     host.appendChild(card);
 
-    const [vis, col, nam] = card.querySelectorAll('.ch-head > *');
+    const [vis, col, lut, nam] = card.querySelectorAll('.ch-head > *');
     const ranges = card.querySelectorAll('.ch-grid input[type=range]');
     const nums = card.querySelectorAll('.ch-grid input[type=number]');
     const keys = ['black', 'white', 'gamma', 'gain'];
@@ -1301,16 +1761,17 @@ function renderChannelCards() {
       c.inInsets = e.target.checked; refresh();
     };
     col.oninput = () => { c.color = col.value; refresh(); };
+    lut.onchange = () => { c.lut = lut.value; col.disabled = !!c.lut; refreshCbarChannels(); refresh(); };
     nam.oninput = () => { c.name = nam.value; refresh(); };
 
     keys.forEach((k, ki) => {
       const apply = (v) => {
         c[k] = (k === 'gamma' || k === 'gain') ? parseFloat(v) : Math.round(parseFloat(v));
-        ranges[ki].value = c[k]; nums[ki].value = c[k];
+        ranges[ki].value = c[k]; nums[ki].value = ki < 2 ? c[k] / vs : c[k];
         drawHist(card, c, m); refresh();
       };
       ranges[ki].oninput = () => apply(ranges[ki].value);
-      nums[ki].oninput = () => apply(nums[ki].value);
+      nums[ki].oninput = () => apply(ki < 2 ? nums[ki].value * vs : nums[ki].value);
     });
 
     card.querySelector('.auto').onclick = () => {
@@ -1328,11 +1789,12 @@ function renderChannelCards() {
     hc.addEventListener('mousedown', (e) => {
       const rect = hc.getBoundingClientRect();
       const val = histValAt(m, (e.clientX - rect.left) / rect.width);
-      histDrag = { hc, c, m, card, ranges, nums,
+      histDrag = { hc, c, m, card, ranges, nums, vs,
                    which: Math.abs(val - c.black) < Math.abs(val - c.white) ? 'black' : 'white' };
       histDragTo(e);
     });
   });
+  refreshCbarChannels();
 }
 
 function histValAt(m, frac) {
@@ -1430,7 +1892,7 @@ function setActive(id) {
       ? `${img.meta.pixel_size_source === 'metadata' ? 'from file metadata' : img.meta.pixel_size_source}`
       : 'no pixel size in file — type it in, or scale bars are skipped';
   }
-  renderImageList(); renderChannelCards(); updateMagInfo(); refresh();
+  renderImageList(); renderChannelCards(); refreshRatioChannels(); updateMagInfo(); refresh();
 }
 
 function updateMagInfo() {
@@ -1466,27 +1928,40 @@ async function openBrowser(mode) {
   if (paths && paths.length) await doOpen(paths, mode === 'open');
 }
 
+/* Where an image is read from in its file.  An image's own src fields (set by
+   Expand to frames) win; the rest follow the global Source controls, so a time
+   frame still takes the global z projection and scene. */
+function srcOf(img) { return Object.assign({}, S.src, (img && img.src) || {}); }
+function openSpec(path, own) {
+  const s = srcOf({ src: own });
+  return { path, t: s.t, z_mode: s.zMode, z_index: s.zIndex, scene: s.scene, derive: s.derive };
+}
+// the same file at another frame is another image, so a path alone is no key
+function imageKey(path, own) { return `${path}|${JSON.stringify(own || {})}`; }
+
+/* `paths` holds file paths or {path, src} for images with their own frame. */
 async function doOpen(paths, replace) {
   if (!paths.length) return;
   busy(true, `loading ${paths.length} image${paths.length > 1 ? 's' : ''}…`);
   try {
-    const r = await jpost('/api/open', {
-      paths, t: S.src.t, z_mode: S.src.zMode, z_index: S.src.zIndex, scene: S.src.scene,
-    });
+    const entries = paths.map(p => (typeof p === 'string' ? { path: p } : p));
+    const r = await jpost('/api/open', { paths: entries.map(e => openSpec(e.path, e.src)) });
     if (replace) { S.images = []; S.activeId = null; clearPlanes(); invalidateComposites(); }
     // Open replaces the figure: another file's channel names and levels go with
     // it -- unless it has the same channels, as the next field of one experiment
     // does, or Reload re-reading the same files at another time point
-    const first = (r.images || [])[0];
+    const first = (r.images || []).find(m => !m.value_scale);   // a ratio's one channel is no template
     const fresh = !S.channels.length || (replace && first && !sameChannels(first));
     (r.images || []).forEach(meta => {
       if (S.images.some(i => i.meta.path === meta.path && i.meta.id === meta.id)) return;
+      const own = (entries[meta.req] || {}).src;
       S.images.push({
         id: meta.id, meta, label: '', enabled: true,
-        crop: null, rotation: 0, insets: [], pixelSize: null,
+        crop: null, rotation: 0, insets: [], pixelSize: null, ...(own ? { src: own } : {}),
+        ...(meta.value_scale ? { levels: chanDefaults(meta) } : {}),
       });
     });
-    if (fresh && S.images.length) initChannels(S.images[0].meta);
+    if (fresh && S.images.length) initChannels(baseImage().meta);
     if (!S.activeId && S.images.length) S.activeId = S.images[0].id;
     await Promise.all(S.images.map(im => ensurePlanes(im)));
     if (r.errors && r.errors.length) {
@@ -1523,6 +1998,162 @@ function applyAutoLabels() {
   renderImageList();
 }
 
+/* The stamp an image made by Expand to frames carries: its time from the file's
+   frame interval, or its depth from the z step; the frame index when the file
+   does not say.  Indices count from 0, as the T and slice boxes do.  own.axis
+   names the axis the frame walks (a z frame of a time frame carries both t and
+   zIndex); sessions from before it fall back to t first. */
+function stampText(own, meta) {
+  if (!own) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  const axis = own.axis || (own.t != null ? 't' : 'z');
+  if (axis === 't' && own.t != null) {
+    const dt = meta && meta.time_interval_s;
+    if (!dt) return `t = ${own.t}`;
+    const sec = own.t * dt;
+    if (sec < 60) return `${formatNum(sec)} s`;
+    const r = Math.round(sec), h = Math.floor(r / 3600), m = Math.floor(r / 60) % 60;
+    return h ? `${h}:${pad(m)}:${pad(r % 60)} h` : `${m}:${pad(r % 60)} min`;
+  }
+  if (axis === 'z' && own.zIndex != null) {
+    const dz = meta && meta.z_step_um;
+    return dz ? `${formatNum(own.zIndex * dz)} µm` : `z = ${own.zIndex}`;
+  }
+  return '';
+}
+
+/* The in-panel stamp's baseline: below whatever already sits in the panel's
+   top-left corner -- an inside title, an inside-top row label, a top-left bar. */
+function stampY(p, rowMode, barHere) {
+  const LB = S.labels, SC = S.scale;
+  let top = p.y + 4;
+  if (LB.titleMode === 'inside' && !(LB.titleFirstOnly && p.row !== 0)) top = Math.max(top, p.y + LB.titleSize + 6);
+  if (rowMode === 'inside_top' && p.first) top = Math.max(top, p.y + LB.rowSize + 6);
+  if (barHere) top = Math.max(top, p.y + SC.margin + SC.thick + (SC.label ? SC.labelSize + 1 : 0) + 3);
+  return top + SC.labelSize;
+}
+
+/* One image becomes one image per frame: same file, its own t or z slice, the
+   active image's crop, cut-outs and levels, and its stamp as the label.  It
+   replaces the image it came from, which is usually one of its own frames. */
+async function expandFrames() {
+  const img = activeImage();
+  if (!img) return;
+  const axis = $('fx-axis').value;
+  const n = axis === 't' ? img.meta.n_t : img.meta.n_z;
+  const a = clamp(Math.round(+$('fx-from').value || 0), 0, n - 1);
+  const b = $('fx-to').value === '' ? n - 1 : clamp(Math.round(+$('fx-to').value), 0, n - 1);
+  const step = Math.max(1, Math.round(+$('fx-step').value) || 1);
+  const owns = [];
+  for (let i = a; i <= b; i += step)
+    owns.push(Object.assign({}, img.src, axis === 't' ? { t: i, axis } : { zMode: 'single', zIndex: i, axis }));
+  if (owns.length < 2) { status(`${img.meta.name} has ${n} ${axis === 't' ? 'time points' : 'z slices'} -- nothing to expand`); return; }
+  busy(true, `loading ${owns.length} frames…`);
+  try {
+    const r = await jpost('/api/open', { paths: owns.map(o => openSpec(img.meta.path, o)) });
+    const keep = JSON.parse(JSON.stringify({ crop: img.crop, rotation: img.rotation, insets: img.insets,
+                                             pixelSize: img.pixelSize, levels: img.levels, marks: img.marks,
+                                             profile: img.profile }));
+    const taken = new Set(S.images.filter(i => i !== img).map(i => i.id));
+    const frames = (r.images || []).filter(m => !taken.has(m.id)).map(meta => {
+      const own = owns[meta.req];
+      return Object.assign(JSON.parse(JSON.stringify(keep)),
+                           { id: meta.id, meta, src: own, enabled: true, label: stampText(own, meta) });
+    });
+    if (!frames.length) return;
+    S.images.splice(S.images.indexOf(img), 1, ...frames);
+    S.activeId = frames[0].id;
+    await Promise.all(frames.map(ensurePlanes));
+    setActive(S.activeId); fitZoom();
+    status(`${frames.length} frames of ${img.meta.name}` +
+           (r.errors && r.errors.length ? ` · ${r.errors.length} failed` : ''));
+  } finally { busy(false); }
+}
+
+/* The source pixel a crop's center came from: the server turns the plane about
+   ((w - 1) / 2, (h - 1) / 2), and the canvas draws source u at R(-a) u, so the
+   source is R(a) of the shown point. */
+function unrotatedPoint(img, x, y) {
+  const a = (img.rotation || 0) * Math.PI / 180;
+  const ox = (img.meta.width - 1) / 2, oy = (img.meta.height - 1) / 2, dx = x - ox, dy = y - oy;
+  return [ox + dx * Math.cos(a) - dy * Math.sin(a), oy + dx * Math.sin(a) + dy * Math.cos(a)];
+}
+
+/* Two more images after the active one: its z-stack cut along X at the crop
+   center's row (XZ) and along Y at its column (YZ), or the max across.  The cut
+   is src.derive, so Reload, undo and sessions re-read it like any frame. */
+async function addOrthoViews() {
+  const img = activeImage();
+  if (!img) return;
+  if (img.src && img.src.derive) { status('an XZ / YZ view is cut from an image as read, not from a derived one'); return; }
+  if (img.meta.n_z < 2) { status(`${img.meta.name} has one z plane -- no XZ / YZ view to make`); return; }
+  const c = fullCrop(img);
+  const [ux, uy] = unrotatedPoint(img, c.x + c.w / 2 - 0.5, c.y + c.h / 2 - 0.5);
+  const max = $('ortho-at').value === 'max';
+  const { zMode, zIndex, ...keep } = img.src || {};   // the view is the whole stack, not one slice
+  const owns = ['xz', 'yz'].map(axis => Object.assign({}, keep, { derive: { kind: 'ortho', axis,
+    at: max ? 'max' : clamp(Math.round(axis === 'xz' ? uy : ux), 0, (axis === 'xz' ? img.meta.height : img.meta.width) - 1) } }));
+  busy(true, 'cutting XZ / YZ views…');
+  try {
+    const r = await jpost('/api/open', { paths: owns.map(o => openSpec(img.meta.path, o)) });
+    if (r.errors && r.errors.length) { status(r.errors[0].error); return; }
+    const taken = new Set(S.images.map(i => i.id));
+    const views = (r.images || []).filter(m => !taken.has(m.id)).map(meta => {
+      const own = owns[meta.req];
+      return { id: meta.id, meta, src: own, enabled: true, label: `${img.label || img.meta.name} ${own.derive.axis.toUpperCase()}`,
+               crop: null, rotation: 0, insets: [], pixelSize: img.pixelSize,
+               levels: img.levels ? JSON.parse(JSON.stringify(img.levels)) : img.levels };
+    });
+    if (!views.length) { status('those XZ / YZ views are already open'); return; }
+    S.images.splice(S.images.indexOf(img) + 1, 0, ...views);
+    await Promise.all(views.map(ensurePlanes));
+    setActive(img.id);
+    const f = views[0].meta.derive.z_scale;
+    status(`XZ / YZ of ${img.meta.name}` + (max ? ', max projection' : ` at y ${owns[0].derive.at}, x ${owns[1].derive.at}`) +
+           (f === 1 && !(img.meta.z_step_um && img.meta.pixel_size_um)
+             ? ' · no z step or pixel size in the file: one row per z slice, not to scale' : ''));
+  } finally { busy(false); }
+}
+
+/* One more image after the active one: channel A over channel B, each less its
+   background, 0 where either is below the threshold.  The recipe is src.derive,
+   so Reload, undo and sessions re-read it as they do an orthogonal view. */
+async function addRatio() {
+  const img = activeImage();
+  if (!img) return;
+  if (img.src && img.src.derive) { status('a ratio is made from an image as read, not from a derived one'); return; }
+  const a = +$('ratio-a').value, b = +$('ratio-b').value;
+  if (a === b) { status('pick two different channels for the ratio'); return; }
+  const own = Object.assign({}, img.src, { derive: { kind: 'ratio', a, b,
+    bgA: +$('ratio-bg-a').value || 0, bgB: +$('ratio-bg-b').value || 0, min: +$('ratio-min').value || 0 } });
+  busy(true, 'computing the ratio…');
+  try {
+    const r = await jpost('/api/open', { paths: [openSpec(img.meta.path, own)] });
+    if (r.errors && r.errors.length) { status(r.errors[0].error); return; }
+    const meta = (r.images || [])[0];
+    if (!meta || S.images.some(i => i.id === meta.id)) { status('that ratio is already open'); return; }
+    const nm = (i) => (chanSettings(img).find(x => x.index === i) || {}).name || cleanName(img.meta.channels[i].name);
+    const ratioName = `${nm(a)}/${nm(b)}`;   // the names the user gave, e.g. LysS/RFP
+    const view = { id: meta.id, meta, src: own, enabled: true, label: `${img.label || img.meta.name} ${ratioName}`,
+                   crop: img.crop ? { ...img.crop } : null, rotation: img.rotation || 0, insets: [],
+                   pixelSize: img.pixelSize, levels: chanDefaults(meta).map(c => ({ ...c, name: ratioName })) };
+    S.images.splice(S.images.indexOf(img) + 1, 0, view);
+    await ensurePlanes(view);
+    setActive(view.id);
+    status(`${ratioName} ratio of ${img.meta.name}`);
+  } finally { busy(false); }
+}
+function refreshRatioChannels() {
+  const img = activeImage();
+  ['ratio-a', 'ratio-b'].forEach((id, k) => {
+    const el = $(id), was = el.value;
+    const cs = img ? chanSettings(img) : [];   // the names the user gave, not the file's
+    el.innerHTML = (img ? img.meta.channels : [])
+      .map(c => `<option value="${c.index}">${escapeHtml((cs.find(x => x.index === c.index) || {}).name || cleanName(c.name))}</option>`).join('');
+    el.value = was && el.querySelector(`option[value="${was}"]`) ? was : String(Math.min(k, el.options.length - 1));
+  });
+}
+
 /* ==================================================================== history
    Everything that changes the figure goes through refresh(), so history commits
    piggyback on it with a debounce: one entry per gesture, not per slider pixel.
@@ -1542,7 +2173,7 @@ function histSnapshot() {
   S.images.forEach(i => metaRegistry.set(i.id, i.meta));
   o.images = S.images.map(i => ({ id: i.id, label: i.label, enabled: i.enabled, crop: i.crop,
                                   rotation: i.rotation, insets: i.insets, pixelSize: i.pixelSize,
-                                  levels: i.levels }));
+                                  levels: i.levels, src: i.src, marks: i.marks, profile: i.profile }));
   return JSON.stringify(o);
 }
 
@@ -1576,7 +2207,7 @@ function applySnapshot(snap) {
     .map(r => Object.assign({}, r, { meta: metaRegistry.get(r.id) }))
     .filter(r => r.meta);
   histCurrent = snap;
-  selText = null;
+  selText = null; selMark = null; selProfile = null;
   invalidateComposites();
   syncAll(); setActive(S.activeId); drawPreview();
   // an image that came back from the dead needs its preview planes again
@@ -1642,8 +2273,12 @@ function roiUnder(p, sp) {                 // index of the cut-out box the point
 
 function hoverCursor(pt) {
   if (textAt(pt)) return 'move';
+  if (S.tool === 'select' && markAt(pt)) return 'move';
+  const ph = S.tool === 'select' && profileAt(pt);
+  if (ph) return ph.end ? 'crosshair' : 'move';
   const p = panelAt(pt);
   if (!p) return 'default';
+  if (S.tool === 'mark' || S.tool === 'profile') return 'crosshair';
   if (p.cell.source === 'inset') return 'grab';
   if (S.tool !== 'select') return 'crosshair';
   const h = roiHandleAt(p, pt);
@@ -1659,7 +2294,7 @@ cv.addEventListener('mousedown', (e) => {
   // labels sit on top of everything and are grabbed first
   const tb = textAt(pt);
   if (tb) {
-    selText = tb.key;
+    selText = tb.key; selMark = null; selProfile = null;   // the last pick is the one Delete acts on
     const o = labelOffset(tb.key);
     drag = { mode: 'move-text', key: tb.key, start: pt, base: { dx: o.dx || 0, dy: o.dy || 0 } };
     const n = labelPeers(tb.key).length;
@@ -1671,6 +2306,34 @@ cv.addEventListener('mousedown', (e) => {
   }
   if (selText) { selText = null; refresh(true); }
 
+  // then marks, with the Select tool: pick one up to move it
+  const mh = S.tool === 'select' && markAt(pt);
+  if (mh) {
+    const m = mh.m;
+    selProfile = null;
+    pickMark(m);
+    drag = { mode: 'move-mark', p: mh.p, img: mh.img, srcRef: Object.assign({}, mh.src), m,
+             start: toSource(mh.p, pt, mh.src), base: { x: m.x, y: m.y, x2: m.x2, y2: m.y2 } };
+    status('drag to move the mark · Delete removes it · the Marks controls edit it · Esc deselects');
+    refresh(true);
+    e.preventDefault();
+    return;
+  }
+  if (selMark) { selMark = null; refresh(true); }
+
+  // then a profile line: an end moves that end, the line moves it whole
+  const ph = S.tool === 'select' && profileAt(pt);
+  if (ph) {
+    selProfile = ph.img;
+    drag = { mode: 'move-prof', prof: ph.img, p: ph.p, img: ph.img, srcRef: Object.assign({}, ph.src),
+             end: ph.end, start: toSource(ph.p, pt, ph.src), base: Object.assign({}, ph.img.profile) };
+    status('drag to move the profile line · Delete removes it · Esc deselects');
+    refresh(true);
+    e.preventDefault();
+    return;
+  }
+  if (selProfile) { selProfile = null; refresh(true); }
+
   const p = panelAt(pt);
   if (!p) return;
   if (p.img.id !== S.activeId) setActive(p.img.id);
@@ -1678,7 +2341,19 @@ cv.addEventListener('mousedown', (e) => {
   // freeze the rect the panel is showing: several modes mutate it as they go
   const srcRef = Object.assign({}, cellSource(img, p.cell));
 
-  if (p.cell.source === 'inset') {
+  if (S.tool === 'mark') {
+    if (S.mark.kind === 'text' && !S.mark.text) { status('type the text in Labels ▸ Marks first'); return; }
+    const m = Object.assign({ x: sp.x, y: sp.y, x2: sp.x, y2: sp.y }, S.mark);
+    (img.marks = img.marks || []).push(m);
+    pickMark(m);
+    drag = { mode: 'draw-mark', p, img, srcRef, m };
+  } else if (S.tool === 'profile') {
+    if (p.cell.source !== 'full') { status('draw a profile on an overview panel, not a cut-out'); return; }
+    if (!S.layout.showProfiles) { S.layout.showProfiles = true; syncAll(); }
+    drag = { mode: 'draw-prof', prof: img, p, img, srcRef, prev: img.profile };
+    img.profile = { x1: sp.x, y1: sp.y, x2: sp.x, y2: sp.y };
+    selProfile = img;
+  } else if (p.cell.source === 'inset') {
     // dragging inside a zoom panel slides the cut-out over the source image
     const k = p.cell.insetIndex || 0;
     drag = { mode: 'pan-inset', p, img, srcRef, k, start: sp, rect0: srcRef };
@@ -1765,15 +2440,50 @@ window.addEventListener('mousemove', (e) => {
   } else if (drag.mode === 'pan-crop') {
     const c = drag.crop0;
     img.crop = { x: c.x - (sp.x - drag.start.x), y: c.y - (sp.y - drag.start.y), w: c.w, h: c.h };
+  } else if (drag.mode === 'draw-mark') {
+    // a point mark follows the pointer; the others stretch from where the drag began
+    if (drag.m.kind === 'asterisk' || drag.m.kind === 'text') Object.assign(drag.m, { x: sp.x, y: sp.y });
+    Object.assign(drag.m, { x2: sp.x, y2: sp.y });
+  } else if (drag.mode === 'draw-prof') {
+    img.profile = Object.assign({}, img.profile, { x2: sp.x, y2: sp.y });
+  } else if (drag.mode === 'move-prof') {
+    const b = drag.base, dx = sp.x - drag.start.x, dy = sp.y - drag.start.y;
+    const one = drag.end !== 2, two = drag.end !== 1;
+    img.profile = { x1: b.x1 + (one ? dx : 0), y1: b.y1 + (one ? dy : 0),
+                    x2: b.x2 + (two ? dx : 0), y2: b.y2 + (two ? dy : 0) };
+  } else if (drag.mode === 'move-mark') {
+    const b = drag.base, dx = sp.x - drag.start.x, dy = sp.y - drag.start.y;
+    Object.assign(drag.m, { x: b.x + dx, y: b.y + dy, x2: b.x2 + dx, y2: b.y2 + dy });
   }
   refresh(true);
 });
 
 window.addEventListener('mouseup', () => {
+  if (drag && drag.mode === 'draw-mark') {
+    // a box or ellipse needs a drag; a click leaves nothing behind
+    const m = drag.m, k = drag.p.w / drag.srcRef.w;
+    if ((m.kind === 'box' || m.kind === 'ellipse') &&
+        (Math.abs(m.x2 - m.x) * k < 2 || Math.abs(m.y2 - m.y) * k < 2)) {
+      drag.img.marks.splice(drag.img.marks.indexOf(m), 1);
+    } else if ((m.kind === 'arrow' || m.kind === 'head') && Math.hypot(m.x2 - m.x, m.y2 - m.y) * k < 1) {
+      m.x = m.x2; m.y = m.y2;            // a click, decided once here in the panel it was drawn in
+    }
+    selMark = null;                      // the controls now set up the next mark, not this one
+    refresh(true);
+  }
+  if (drag && drag.mode === 'draw-prof') {
+    // a click is not a line: the profile it replaced stays
+    const pr = drag.img.profile, k = drag.p.w / drag.srcRef.w;
+    if (Math.hypot(pr.x2 - pr.x1, pr.y2 - pr.y1) * k < 3) {
+      if (drag.prev) drag.img.profile = drag.prev; else delete drag.img.profile;
+    }
+  }
   if (drag) {
+    const prof = drag.prof;
     if (drag.img) { setActive(drag.img.id); updateMagInfo(); }
     drag = null;
     pushHistory();
+    if (prof) refresh(true);             // the plot waited for the line to be let go
   }
 });
 
@@ -1782,7 +2492,7 @@ cv.addEventListener('contextmenu', (e) => {
   const tb = textAt(canvasPoint(e));
   if (!tb) return;
   e.preventDefault();
-  selText = tb.key;
+  selText = tb.key; selMark = null; selProfile = null;
   rotateLabel(tb.key, e.shiftKey ? 90 : -90);
 });
 
@@ -1845,6 +2555,135 @@ function fitZoom() {
   refresh(true);
 }
 
+// ======================================================== adjustments report
+/* What was done to the pixels, for a journal's image-integrity questions: each
+   figure image in order (where it was read from, how it was cut, its levels per
+   channel), the figure-wide settings, and a methods paragraph that names every
+   nonlinear step.  Plain text from state and the resolved layout `lay`. */
+function adjustmentsReport(lay, name, widthMm = S.exp.widthMm) {
+  const f = formatNum, g = (v) => +(+v).toPrecision(4), yn = (b) => (b ? 'yes' : 'no');
+  const L = S.layout, SC = S.scale, imgs = figureImages(), out = [];
+  const label = (img) => img.label || img.meta.name;
+  // Keys name one image: two folders can hold the same file name, so a shared label gets its position.
+  const tag = (img) => {
+    const n = imgs.findIndex(o => o.id === img.id);
+    return imgs.some((o, k) => k !== n && label(o) === label(img)) ? `${label(img)} (image ${n + 1})` : label(img);
+  };
+  const notes = new Map();   // methods sentence -> tags of the images it applies to
+  const note = (s, img) => { if (!notes.has(s)) notes.set(s, new Set()); notes.get(s).add(tag(img)); };
+  const levelsByName = new Map();   // channel name -> tag -> its levels, to spot differences
+  const PROJ = { max: 'maximum-intensity', mean: 'mean-intensity', sum: 'sum' };
+  out.push(`MicroFig adjustments report: ${name}`, '');
+  imgs.forEach((img, n) => {
+    const m = img.meta, s = srcOf(img), d = s.derive, px = pixelSizeOf(img), vs = m.value_scale || 1;
+    const um = (w, h) => (px ? ` (${g(w * px)} × ${g(h * px)} µm)` : '');
+    out.push(`Image ${n + 1}: ${label(img)}`, `  file: ${m.path}`);
+    if (m.n_scenes > 1) out.push(`  scene: ${s.scene} of ${m.n_scenes} (counting from 0)`);
+    if (m.n_t > 1) out.push(`  time point: ${s.t} of ${m.n_t} (counting from 0)` +
+                            (m.time_interval_s ? `, ${stampText({ t: s.t }, m)}` : ''));
+    if (m.n_z > 1) {
+      out.push(s.zMode === 'single' ? `  z: slice ${s.zIndex} of ${m.n_z} (counting from 0)`
+                                    : `  z: ${PROJ[s.zMode] || s.zMode} projection of all ${m.n_z} slices`);
+      note(s.zMode === 'single' ? 'Z stacks are shown as single optical sections'
+                                : `Z stacks are shown as ${PROJ[s.zMode] || s.zMode} projections`, img);
+    }
+    if (d && d.kind === 'ortho') {
+      const zsc = m.derive && m.derive.z_scale;
+      out.push(`  derived: ${d.axis.toUpperCase()} view of the whole z stack, ` +
+               (d.at === 'max' ? 'maximum across' : `cut at ${d.axis === 'xz' ? 'row' : 'column'} ${d.at}`) +
+               (zsc == null ? '' : zsc === 1 ? ', one row per z slice'
+                                 : `, z stretched ×${g(zsc)} by linear interpolation`));
+      if (zsc && zsc !== 1) note('Orthogonal views were stretched in z to the xy pixel size by linear interpolation', img);
+    }
+    if (d && d.kind === 'ratio') {
+      out.push(`  derived: ratio of channel ${d.a + 1} over channel ${d.b + 1}` +
+               (m.channels && m.channels[0] ? ` (${m.channels[0].name})` : '') +
+               `, backgrounds ${g(d.bgA)} and ${g(d.bgB)} subtracted, 0 where either is below ${g(d.min)}` +
+               ` or the denominator is 0 or less, stored ×${vs}`);
+      note(`Ratio images are (A - background A) / (B - background B), set to 0 below a threshold`, img);
+    }
+    out.push('  pixel size: ' + (!px ? 'none (no scale bar)'
+      : `${g(px)} µm (${img.pixelSize != null ? 'typed' : m.pixel_size_source || 'metadata'})`));
+    const c = fullCrop(img);
+    out.push(`  crop: x ${f(c.x)}, y ${f(c.y)}, ${f(c.w)} × ${f(c.h)} px${um(c.w, c.h)}` +
+             (c === img.crop ? '' : ', the whole image'));
+    const rot = +img.rotation || 0;
+    // imgio._rotate_stack flips only 180° turns and square quarter turns; the rest it interpolates.
+    const resampled = rot % 90 || (rot % 180 && m.width !== m.height);
+    out.push(`  rotation: ${f(rot)}°` + (resampled ? ' (resampled, bilinear)' : ''));
+    if (resampled) note(`A rotation by ${f(rot)}° was resampled by bilinear interpolation`, img);
+    const ov = lay.panels.find(p => p.img.id === img.id && p.cell.source === 'full');
+    insetIndicesInUse(lay, img.id).sort().forEach(k => {
+      const r = insetRect(img, k);
+      const q = lay.panels.find(p => p.img.id === img.id && p.cell.source === 'inset' && (p.cell.insetIndex || 0) === k);
+      const mag = ov && (q.w / r.w) / (ov.w / c.w);
+      out.push(`  cut-out ${k + 1}: x ${f(r.x)}, y ${f(r.y)}, ${f(r.w)} × ${f(r.h)} px${um(r.w, r.h)}` +
+               (mag ? `, ${f(mag)}× the overview` : ''));
+    });
+    if ((img.marks || []).length) out.push(`  marks: ${img.marks.length}`);
+    const pr = img.profile;
+    if (pr) out.push(`  profile line: (${f(pr.x1)}, ${f(pr.y1)}) to (${f(pr.x2)}, ${f(pr.y2)}) px` +
+      (px ? `, ${g(Math.hypot(pr.x2 - pr.x1, pr.y2 - pr.y1) * px)} µm` : '') + (L.showProfiles ? '' : ', not shown'));
+    const cs = chanSettings(img);
+    out.push(`  channels (black and white points ${cs === S.channels ? 'shared by every image' : "this image's own"}` +
+             (vs !== 1 ? `, in ratio units: stored ÷ ${vs}` : '') + '):');
+    cs.filter(ch => ch.index < m.n_channels).forEach(ch => {
+      if (!ch.visible) { out.push(`    ${ch.name}: not shown`); return; }
+      const gm = +ch.gamma, gn = +ch.gain;
+      out.push(`    ${ch.name}: ${ch.lut ? `color scale ${ch.lut}` : `color ${ch.color}`}; ` +
+               `black ${g(ch.black / vs)}, white ${g(ch.white / vs)}; gamma ${g(gm)}; gain ${g(gn)}; ` +
+               `in merge ${yn(ch.inMerge !== false)}; in cut-outs ${yn(ch.inInsets !== false)}`);
+      if (gm !== 1) note(`Gamma ${g(gm)} (nonlinear) was applied to ${ch.name}`, img);
+      if (gn > 1) note(`Gain ${g(gn)} (nonlinear: the top ${Math.round(100 * (1 - Math.pow(gn, -(gm > 0 ? gm : 1))))} % of the ` +
+                       `black-to-white range clips to full intensity) was applied to ${ch.name}`, img);
+      if (gn < 1) note(`Gain ${g(gn)} dimmed ${ch.name} linearly`, img);
+      if (ch.lut) note(`${ch.name} is shown in the ${ch.lut} color scale (a fixed lookup table from black to white point)`, img);
+      if (!levelsByName.has(ch.name)) levelsByName.set(ch.name, new Map());
+      levelsByName.get(ch.name).set(tag(img), `${g(ch.black / vs)}..${g(ch.white / vs)}` +
+        (gm !== 1 ? `, gamma ${g(gm)}` : '') + (gn !== 1 ? `, gain ${g(gn)}` : ''));
+    });
+    out.push('');
+  });
+
+  const bars = new Set();
+  if (SC.on) pickScalebarPanels(lay).forEach(p => {
+    const b = barUmOf(p), auto = p.cell.source === 'inset' ? SC.autoInset : SC.auto;
+    bars.add(`${tag(p.img)}, ${p.cell.source === 'inset' ? `cut-out ${(p.cell.insetIndex || 0) + 1}` : 'overview'}: ` +
+             (b ? `${g(b)} µm (${auto ? 'auto' : 'fixed'})` : 'none, no pixel size'));
+  });
+  out.push('Figure',
+    `  export: ${g(widthMm)} mm wide at ${S.exp.dpi} dpi; upsampling above native pixels ` +
+      (S.exp.upsample ? 'allowed (small regions are interpolated up)' : 'not allowed (never more pixels than the source)'),
+    `  merge blend: ${S.blend}; inverted: ${yn(S.invert)}`,
+    `  lone channels drawn in: ${L.mono === 'none' ? 'their own color' : `${L.monoColor} (${L.mono === 'all' ? 'everywhere' : 'cut-outs only'})`}`,
+    `  same scale across images: ${L.sameScale ? 'on' : 'off'}`,
+    `  black and white points: ${S.perImageLevels ? 'per image' : 'shared by every image'}`,
+    `  scale bars:${!SC.on ? ' off' : bars.size ? '' : ' none'}`);
+  bars.forEach(b => out.push(`    ${b}`));
+
+  const para = ['Images were adjusted linearly (black and white points) in MicroFig.'];
+  notes.forEach((who, s) => para.push(`${s}${who.size === imgs.length ? '' : ` in ${[...who].join(', ')}`}.`));
+  if (S.invert) para.push('Colors were inverted (dark on white) in every panel.');
+  const differ = [];
+  levelsByName.forEach((byImg, ch) => {
+    if (new Set(byImg.values()).size > 1)
+      differ.push(`${ch} (${[...byImg].map(([k, v]) => `${k} ${v}`).join('; ')})`);
+  });
+  if (differ.length) para.push(`Levels differ between images compared in this figure for ${differ.join(', ')}; ` +
+                               'their intensities are not directly comparable.');
+  else if (imgs.length > 1) para.push('Each channel had the same levels in every image.');
+  out.push('', 'Methods', para.join(' '), '');
+  return out.join('\n');
+}
+
+function downloadText(text, filename) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
 // ==================================================================== export
 function planForExport() {
   const p = buildPlan();
@@ -1858,15 +2697,19 @@ async function exportFigure(fmt) {
   const name = $('exp-name').value.trim() || 'figure';
   busy(true, `rendering ${fmt.toUpperCase()}…`);
   try {
-    const body = { plan: planForExport(), format: fmt, filename: name };
-    if (dir) body.out_dir = dir;
+    const plan = buildPlan(), lay = plan._layout;
+    delete plan._layout;
+    const body = { plan, format: fmt, filename: name };
+    // a folder export also writes the adjustments report beside the figure
+    if (dir) Object.assign(body, { out_dir: dir, report: adjustmentsReport(lay, name) });
     const r = await fetch('/api/export', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     });
     if (!r.ok) { alert('Export failed: ' + (await r.text()).slice(0, 400)); return; }
     if (dir) {
       const j = await r.json();
-      status('saved ' + (j.saved || '?') + (j.bytes ? ` (${(j.bytes / 1048576).toFixed(2)} MB)` : ''));
+      status('saved ' + (j.saved || '?') + (j.bytes ? ` (${(j.bytes / 1048576).toFixed(2)} MB)` : '') +
+             (j.report ? ' and its adjustments report' : ''));
     } else {
       const blob = await r.blob();
       const a = document.createElement('a');
@@ -1901,10 +2744,11 @@ async function batchExport() {
   const fmt = $('export-format').value;
   const saved = S.images.map(i => i.enabled);
   const jobs = [], taken = new Set();
+  const refs = S.layout.sameScale ? S.images.filter((_, k) => saved[k]) : null;
   for (let i = 0; i < S.images.length; i++) {
     if (!saved[i]) continue;
     S.images.forEach((im, k) => { im.enabled = (k === i); });
-    const plan = buildPlan(); delete plan._layout;
+    const plan = buildPlan(refs), lay = plan._layout; delete plan._layout;
     // two folders can hold the same file name; without this the second one
     // silently overwrites the first in the output folder
     // .ome.tif loses both halves -- a figure called probe.ome.png reads like a mistake
@@ -1912,8 +2756,17 @@ async function batchExport() {
     let name = stem;
     for (let k = 2; taken.has(name); k++) name = `${stem}_${k}`;
     taken.add(name);
-    jobs.push({ plan, filename: name });
+    jobs.push({ plan, filename: name, lay, i });
   }
+  /* Same scale: one mm per figure unit in every file, so one µm per mm.  The
+     widest file gets the export width, the rest their share of it. */
+  const wMax = Math.max(...jobs.map(j => j.plan.width));
+  jobs.forEach(j => {
+    if (refs) j.plan.physical_width_mm = S.exp.widthMm * j.plan.width / wMax;
+    S.images.forEach((im, k) => { im.enabled = (k === j.i); });   // the report reads the enabled image
+    j.report = adjustmentsReport(j.lay, j.filename, j.plan.physical_width_mm);
+    delete j.lay; delete j.i;
+  });
   S.images.forEach((im, k) => { im.enabled = saved[k]; });
   refresh(true);
   if (!jobs.length) { alert('No images enabled.'); return; }
@@ -1928,7 +2781,7 @@ async function batchExport() {
 
 // =================================================================== presets
 function presetPayload() {
-  const { images, activeId, zoom, ...rest } = S;
+  const { images, activeId, zoom, showClipped, ...rest } = S;   // a view toggle, not a look
   return JSON.parse(JSON.stringify(rest));
 }
 async function loadPresetList(sel) {
@@ -1947,7 +2800,7 @@ function sessionPayload() {
   o.images = S.images.map(i => ({
     path: i.meta.path, label: i.label, enabled: i.enabled,
     crop: i.crop, rotation: i.rotation, insets: i.insets,
-    pixelSize: i.pixelSize, levels: i.levels,
+    pixelSize: i.pixelSize, levels: i.levels, src: i.src, marks: i.marks, profile: i.profile,
   }));
   const active = activeImage();
   o.activePath = active ? active.meta.path : null;
@@ -1962,15 +2815,15 @@ async function loadSessionList(sel) {
 }
 
 async function applySession(d) {
-  const paths = (d.images || []).map(im => im.path);
+  const paths = (d.images || []).map(im => ({ path: im.path, src: im.src }));
   if (d.src) Object.assign(S.src, d.src);   // doOpen reads S.src for t/z/scene
   S.channels = []; S.activeId = null;
   clearPlanes(); invalidateComposites();
   await doOpen(paths, true);
 
-  const byPath = new Map((d.images || []).map(im => [im.path, im]));
+  const byKey = new Map((d.images || []).map(im => [imageKey(im.path, im.src), im]));
   S.images.forEach(img => {
-    const saved = byPath.get(img.meta.path);
+    const saved = byKey.get(imageKey(img.meta.path, img.src));
     if (!saved) return;
     img.label = saved.label || '';
     img.enabled = saved.enabled !== false;
@@ -1979,10 +2832,14 @@ async function applySession(d) {
     img.insets = saved.insets || [];
     img.pixelSize = saved.pixelSize != null ? saved.pixelSize : null;
     img.levels = saved.levels || null;
+    img.marks = saved.marks || [];
+    if (saved.profile) img.profile = saved.profile;
   });
+  selMark = null; selProfile = null;
 
   // everything else is a full restore, not a merge onto whatever is current
-  Object.assign(S.layout, { colGap: null, rowGap: null });   // sessions older than these keys
+  Object.assign(S.layout, { colGap: null, rowGap: null, sameScale: false });   // sessions older than these keys
+  Object.assign(S.labels, { cbarImage: '', cbar: false, cbarChannel: '', cbarTitle: '', stampInPanel: false });   // and older than these
   Object.keys(d).forEach(k => {
     if (k === 'images' || k === 'activePath' || S[k] === undefined) return;
     if (k === 'textOffsets') { S.textOffsets = d.textOffsets || {}; selText = null; return; }
@@ -2007,7 +2864,7 @@ function initUI() {
     b.className = 'btn small'; b.title = p.name;
     b.innerHTML = p.colors.map(c => `<span style="display:inline-block;width:9px;height:9px;background:${c};border-radius:2px;margin-right:2px"></span>`).join('') + ' ';
     b.onclick = () => {
-      chanSettings(activeImage()).forEach((c, i) => { c.color = p.colors[i % p.colors.length]; });
+      chanSettings(activeImage()).forEach((c, i) => { c.color = p.colors[i % p.colors.length]; c.lut = ''; });
       renderChannelCards(); refresh();
     };
     ph.appendChild(b);
@@ -2036,6 +2893,11 @@ function initUI() {
   };
   $('btn-fit').onclick = fitZoom;
   $('show-guides').onchange = (e) => { S.showGuides = e.target.checked; refresh(true); };
+  $('show-clipped').onchange = async (e) => {
+    S.showClipped = e.target.checked;
+    if (S.showClipped) { await Promise.all(S.images.map(ensurePlanes)).catch(() => {}); invalidateComposites(); }
+    refresh(true);
+  };
   $('btn-undo').onclick = undo;
   $('btn-redo').onclick = redo;
 
@@ -2073,8 +2935,12 @@ function initUI() {
     ['inset-box', 'insetBox', S.layout], ['inset-leader', 'insetLeader', S.layout],
     ['inset-color', 'insetColor', S.layout], ['inset-stroke', 'insetStroke', S.layout, Number],
     ['inset-border', 'insetBorder', S.layout],
+    ['prof-show', 'showProfiles', S.layout], ['prof-normalize', 'profNormalize', S.layout],
+    ['same-scale', 'sameScale', S.layout],
     ['mono-mode', 'mono', S.layout], ['mono-color', 'monoColor', S.layout],
-    ['title-first-only', 'titleFirstOnly', S.labels],
+    ['title-first-only', 'titleFirstOnly', S.labels], ['stamp-in-panel', 'stampInPanel', S.labels],
+    ['cbar-on', 'cbar', S.labels], ['cbar-channel', 'cbarChannel', S.labels, null,
+      (v) => { const a = activeImage(); S.labels.cbarImage = v !== '' && a ? imageKey(a.meta.path, a.src) : ''; }], ['cbar-title', 'cbarTitle', S.labels],
     ['bg-color', 'bg', S.layout, null, contrastLabelsWithBg],
     ['bg-transparent', 'bgTransparent', S.layout, null, contrastLabelsWithBg],
     ['sb-on', 'on', S.scale], ['sb-len', 'len', S.scale, Number], ['sb-auto', 'auto', S.scale],
@@ -2098,6 +2964,8 @@ function initUI() {
     ['export-format', 'format', S.exp], ['exp-dir', 'dir', S.exp],
   ];
   B.forEach(([id, prop, obj, cast, onChange]) => bind(id, prop, obj, cast, onChange));
+  MARK_KEYS.forEach(k => bind('mark-' + k, k, S.mark, k === 'width' || k === 'size' ? Number : null,
+                              (v) => { if (selMark) selMark[k] = v; }));
 
   $('blend-mode').onchange = (e) => { S.blend = e.target.value; refresh(); };
   $('invert-lut').onchange = (e) => { S.invert = e.target.checked; refresh(); };
@@ -2211,14 +3079,18 @@ function initUI() {
     refresh(true);
   };
   $('btn-reload').onclick = async () => {
-    const paths = S.images.map(i => i.meta.path);
-    const labels = new Map(S.images.map(i => [i.meta.path, i.label]));
+    const paths = S.images.map(i => ({ path: i.meta.path, src: i.src }));
+    const labels = new Map(S.images.map(i => [imageKey(i.meta.path, i.src), i.label]));
     clearPlanes(); invalidateComposites();
     S.images = []; S.activeId = null;
     await doOpen(paths, true);
-    S.images.forEach(im => { im.label = labels.get(im.meta.path) || im.label; });
+    S.images.forEach(im => { im.label = labels.get(imageKey(im.meta.path, im.src)) || im.label; });
     renderImageList(); refresh(true);
   };
+  $('btn-expand').onclick = expandFrames;
+  $('btn-ortho').onclick = addOrthoViews;
+  $('btn-ratio').onclick = addRatio;
+  $('btn-prof-csv').onclick = downloadProfileCsv;
 
   // browser
   // other images are not the session any more: its board link must not follow them
@@ -2235,6 +3107,12 @@ function initUI() {
     // a session saved as linked ("board": true) updates omnifig from any browser
     linked: (k) => k === 'session ' + boardSession });
   $('btn-export-2').onclick = () => exportFigure();
+  $('btn-adj-report').onclick = () => {
+    if (!figureImages().length) { status('no images in the figure'); return; }
+    const name = $('exp-name').value.trim() || 'figure';
+    downloadText(adjustmentsReport(buildPlan()._layout, name), name + '.adjustments.txt');
+    status(`saved ${name}.adjustments.txt`);
+  };
   $('btn-export-batch').onclick = () => {
     document.querySelector('#tabs button[data-tab=export]').click();
     $('batch-dir').focus();
@@ -2282,7 +3160,8 @@ function initUI() {
     Object.keys(d).forEach(k => {
       if (k === 'channels') {
         // keep channel count of the current image, adopt colors/levels where they line up
-        d.channels.forEach((c, i) => { if (S.channels[i]) Object.assign(S.channels[i], c); });
+        // a preset with no `lut` (older, or never set) means colors: clear the scale
+        d.channels.forEach((c, i) => { if (S.channels[i]) Object.assign(S.channels[i], { lut: '' }, c); });
       } else if (k === 'textOffsets') {
         S.textOffsets = d.textOffsets || {};   // replace: merging would keep stale placements
         selText = null;
@@ -2338,7 +3217,7 @@ function initUI() {
         S.images.push({ id: meta.id, meta, label: '', enabled: true,
                         crop: null, rotation: 0, insets: [], pixelSize: null });
       });
-      if (!S.channels.length && S.images.length) initChannels(S.images[0].meta);
+      if (!S.channels.length && S.images.length) initChannels(baseImage().meta);
       if (!S.activeId && S.images.length) S.activeId = S.images[0].id;
       await Promise.all(S.images.map(im => ensurePlanes(im)));
       applyAutoLabels(); setActive(S.activeId); fitZoom();
@@ -2361,8 +3240,25 @@ function initUI() {
     if (key === 'v') document.querySelector('[data-tool=select]').click();
     if (key === 'c') document.querySelector('[data-tool=crop]').click();
     if (key === 'i') document.querySelector('[data-tool=inset]').click();
+    if (key === 'a') document.querySelector('[data-tool=mark]').click();
+    if (key === 'p') document.querySelector('[data-tool=profile]').click();
     if (key === 'f') fitZoom();
-    if (e.key === 'Escape' && selText) { selText = null; refresh(true); }
+    if (e.key === 'Escape' && (selText || selMark || selProfile)) { selText = null; selMark = null; selProfile = null; refresh(true); }
+    if ((e.key === 'Delete' || e.key === 'Backspace') && selProfile) {
+      delete selProfile.profile;
+      selProfile = null;
+      refresh(true); pushHistory();
+      e.preventDefault();
+      return;
+    }
+    if ((e.key === 'Delete' || e.key === 'Backspace') && selMark) {
+      const owner = S.images.find(i => (i.marks || []).includes(selMark));
+      if (owner) owner.marks.splice(owner.marks.indexOf(selMark), 1);
+      selMark = null;
+      refresh(true); pushHistory();
+      e.preventDefault();
+      return;
+    }
     if (!selText) return;
     if (key === 'r') { rotateLabel(selText, e.shiftKey ? 90 : -90); e.preventDefault(); }
     const step = e.shiftKey ? 10 : 1;
@@ -2376,6 +3272,9 @@ function initUI() {
   $('autolabel-token-row').classList.add('hidden');
   loadPresetList();
   loadSessionList();
+  jget('/static/luts.json').then(t => {
+    LUTS = t; lutCache.clear(); invalidateComposites(); renderChannelCards(); refresh(true);
+  });
   refresh(true);
   pushHistory();                       // seed the baseline undo state
   updateUndoButtons();

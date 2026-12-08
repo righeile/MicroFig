@@ -86,6 +86,40 @@
       <button class="btn small" id="btn-reload">Reload</button>
     </div>
     <div class="row">
+      <label class="grow">Frames <select id="fx-axis">
+        <option value="t">time points</option>
+        <option value="z">z slices</option>
+      </select></label>
+      <button class="btn small" id="btn-expand"
+        title="one image per frame of the active image, labeled with its time stamp">Expand to frames</button>
+    </div>
+    <div class="row">
+      <label class="narrow">from <input type="number" id="fx-from" value="0" min="0"></label>
+      <label class="narrow">to <input type="number" id="fx-to" min="0" placeholder="last"></label>
+      <label class="narrow">step <input type="number" id="fx-step" value="1" min="1"></label>
+    </div>
+    <div class="row">
+      <label class="grow">Orthogonal at <select id="ortho-at">
+        <option value="center">crop center</option>
+        <option value="max">max projection</option>
+      </select></label>
+      <button class="btn small" id="btn-ortho"
+        title="two more images: the active image's z-stack cut along X (XZ) and along Y (YZ)">Add XZ / YZ views</button>
+    </div>
+    <div class="row">
+      <label class="grow">Ratio <select id="ratio-a" title="numerator channel"></select></label>
+      <label class="grow">over <select id="ratio-b" title="denominator channel"></select></label>
+    </div>
+    <div class="row">
+      <label class="narrow" title="background subtracted from the numerator">bg A <input type="number" id="ratio-bg-a" value="0" min="0"></label>
+      <label class="narrow" title="background subtracted from the denominator">bg B <input type="number" id="ratio-bg-b" value="0" min="0"></label>
+      <label class="narrow" title="a pixel where either channel, less its background, is below this is 0 (black)">min <input type="number" id="ratio-min" value="0" min="0"></label>
+    </div>
+    <div class="row">
+      <button class="btn small" id="btn-ratio"
+        title="one more image: channel A over channel B, in a color scale">Add ratio image</button>
+    </div>
+    <div class="row">
       <label class="grow">Preview quality
         <select id="preview-quality">
           <option value="600">fast (600 px)</option>
@@ -103,6 +137,8 @@
         <button data-tool="select" class="active">Select</button>
         <button data-tool="crop">Crop</button>
         <button data-tool="inset">Inset ROI</button>
+        <button data-tool="mark" title="Annotate (A): arrows, asterisks, boxes, ellipses and text -- Labels ▸ Marks">Annotate</button>
+        <button data-tool="profile" title="Profile (P): drag a line on an overview panel; its intensities are plotted beside the image -- Layout ▸ Profiles">Profile</button>
       </div>
       <div class="divider"></div>
       <button class="btn small" id="btn-undo" title="Undo (⌘Z / Ctrl+Z)" disabled>↶</button>
@@ -115,6 +151,7 @@
       <button class="btn small" id="btn-fit">Fit</button>
       <div class="divider"></div>
       <label class="chk"><input type="checkbox" id="show-guides" checked> guides</label>
+      <label class="chk" title="Preview only: red where a channel is at or above its white point, blue where every channel is at or below its black point"><input type="checkbox" id="show-clipped"> show clipped</label>
       <div class="spacer"></div>
       <span id="stage-info" class="mono dim"></span>
     </div>
@@ -195,6 +232,9 @@
         <label>Column gap <input type="number" id="col-gap" placeholder="3× gap" min="0" step="0.5"></label>
         <label>Row gap <input type="number" id="row-gap" placeholder="2× gap" min="0" step="0.5"></label>
       </div>
+      <div class="row">
+        <label class="chk grow" title="every overview shows the same µm per unit, and every cut-out too; the largest keeps the panel height, the rest shrink"><input type="checkbox" id="same-scale"> same scale across images</label>
+      </div>
       <div class="sec-title">Insets (zoomed cut-outs)</div>
       <div class="row">
         <label>Count <input type="number" id="inset-count" value="1" min="0" max="4" step="1"></label>
@@ -215,6 +255,14 @@
       </div>
       <div class="row">
         <label class="chk grow"><input type="checkbox" id="inset-border" checked> outline the inset panel too</label>
+      </div>
+      <div class="sec-title">Profiles</div>
+      <div class="row">
+        <label class="chk grow" title="a plot of the line drawn with the Profile tool, at the end of the image's first row"><input type="checkbox" id="prof-show" checked> show profiles</label>
+        <label class="chk grow" title="each channel from its own minimum (0) to maximum (1)"><input type="checkbox" id="prof-normalize" checked> normalize</label>
+      </div>
+      <div class="row">
+        <button class="btn small" id="btn-prof-csv" title="the active image's profile: distance, then one column per channel">Download profile CSV</button>
       </div>
       <div class="sec-title">Crop</div>
       <div class="row">
@@ -336,6 +384,7 @@
           <select id="rowlabel-mode">
             <option value="left">left gutter</option>
             <option value="inside">inside first panel</option>
+            <option value="inside_top">inside first panel, top</option>
             <option value="none">off</option>
           </select>
         </label>
@@ -349,6 +398,43 @@
         <label class="grow">Color <input type="color" id="rowlabel-color" value="#000000"></label>
         <label class="chk"><input type="checkbox" id="rowlabel-italic"> italic</label>
       </div>
+      <div class="sec-title">Time stamps</div>
+      <div class="row">
+        <label class="chk grow" title="frames made by Expand to frames; color, size and halo of the scale bar label">
+          <input type="checkbox" id="stamp-in-panel"> time stamp in the panel</label>
+      </div>
+      <div class="sec-title">Color bar</div>
+      <div class="row">
+        <label class="chk" title="a strip right of the first panel, ticks at the black and white points">
+          <input type="checkbox" id="cbar-on"> color bar</label>
+        <label class="grow">for <select id="cbar-channel"><option value="">first color scale</option></select></label>
+      </div>
+      <div class="row">
+        <label class="grow">Title <input type="text" id="cbar-title" placeholder="none"></label>
+      </div>
+      <div class="sec-title">Marks</div>
+      <div class="row">
+        <label class="grow">Kind
+          <select id="mark-kind">
+            <option value="arrow">arrow</option><option value="head">arrowhead</option>
+            <option value="asterisk">asterisk</option><option value="text">text</option>
+            <option value="box">box</option><option value="ellipse">ellipse</option>
+          </select>
+        </label>
+        <label>Color <input type="color" id="mark-color" value="#ffffff"></label>
+      </div>
+      <div class="row">
+        <label>Width <input type="number" id="mark-width" value="1.5" min="0.25" step="0.25"></label>
+        <label>Size <input type="number" id="mark-size" value="12" min="1" step="1"></label>
+        <label class="chk"><input type="checkbox" id="mark-insets" checked> in cut-outs</label>
+      </div>
+      <div class="row">
+        <label class="grow">Text <input type="text" id="mark-text" value="text"></label>
+      </div>
+      <div class="hint">With <b>Annotate</b> (A), drag on a panel: an arrow runs from where you
+        press to its head, a box or ellipse is the rubber band, an asterisk or text lands where
+        you click. With Select, click a mark to move it, Delete removes it, and these controls
+        edit it. Size is the head, asterisk or text size; width and size are figure units.</div>
       <div class="sec-title">Figure title</div>
       <div class="row">
         <label class="grow">Text <input type="text" id="fig-title" placeholder="(optional)"></label>
@@ -413,6 +499,10 @@
       </div>
       <div class="row">
         <button class="btn primary grow" id="btn-export-2">Export figure</button>
+      </div>
+      <div class="row">
+        <button class="btn grow" id="btn-adj-report"
+          title="Every adjustment to the pixels, per image and channel, with a methods paragraph; a folder or batch export also writes it beside each figure">Adjustments report</button>
       </div>
       <div class="sec-title">Batch: one file per image</div>
       <div class="hint">Renders the current template separately for every image in the list

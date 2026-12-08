@@ -10,17 +10,23 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import math
 import os
 import xml.sax.saxutils as sax
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from imgio import STORE
+from imgio import STORE, block_mean
 
 MM_PER_INCH = 25.4
+# color scales (fire, viridis, ...): 256 RGB rows each, the same file app.js reads
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "luts.json"),
+          encoding="utf-8") as _f:
+    LUTS = {k: np.array(v, np.float32) / 255.0 for k, v in json.load(_f).items()}
 
 _FONT_DIRS = [
     "/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts",
@@ -72,13 +78,18 @@ def flatten_rgba(img: Image.Image, background: str) -> Image.Image:
 # --------------------------------------------------------------------------
 
 def apply_levels(plane: np.ndarray, black: float, white: float, gamma: float,
-                 gain: float) -> np.ndarray:
-    """Raw plane -> float32 intensity in [0, 1]."""
+                 gain: float, dtype=np.float32) -> np.ndarray:
+    """Raw plane -> float32 intensity in [0, 1] (float64 for a color scale's index,
+    as the browser computes it)."""
     white = float(white)
     black = float(black)
     if white <= black:
         white = black + 1e-6
-    v = (plane.astype(np.float32) - black) / (white - black)
+    v = plane.astype(dtype) - black
+    if dtype is np.float64:   # a color scale's row: lutFor's multiply by the reciprocal,
+        v *= 1.0 / (white - black)   # which picks another row than a division at k + 0.5
+    else:
+        v /= (white - black)
     np.clip(v, 0.0, 1.0, out=v)
     g = float(gamma) if gamma and gamma > 0 else 1.0
     if abs(g - 1.0) > 1e-6:
@@ -103,10 +114,15 @@ def composite(stack: np.ndarray, channels: Sequence[dict], blend: str = "add",
         idx = int(spec.get("index", 0))
         if idx < 0 or idx >= stack.shape[0]:
             continue
+        lut = LUTS.get(spec.get("lut") or "")
         v = apply_levels(stack[idx], spec.get("black", 0), spec.get("white", 65535),
-                         spec.get("gamma", 1.0), spec.get("gain", 1.0))
-        color = np.array(hex_to_rgb(spec.get("color", "#ffffff")), dtype=np.float32)
-        contrib = v[:, :, None] * color[None, None, :]
+                         spec.get("gamma", 1.0), spec.get("gain", 1.0),
+                         np.float64 if lut is not None else np.float32)
+        if lut is not None:   # a color scale: t -> row round(t * 255), as lutFor does
+            contrib = lut[np.floor(v * 255 + 0.5).astype(np.intp)]
+        else:
+            color = np.array(hex_to_rgb(spec.get("color", "#ffffff")), dtype=np.float32)
+            contrib = v[:, :, None] * color[None, None, :]
         if blend == "max":
             np.maximum(out, contrib, out=out)
         elif blend == "screen":
@@ -153,9 +169,7 @@ def render_panel(item: dict, out_w: int, out_h: int,
     if sub.shape[2] > out_w * 2 and sub.shape[1] > out_h * 2:
         fy = max(1, sub.shape[1] // max(out_h, 1))
         fx = max(1, sub.shape[2] // max(out_w, 1))
-        ny = (sub.shape[1] // fy) * fy
-        nx = (sub.shape[2] // fx) * fx
-        sub = sub[:, :ny, :nx].reshape(sub.shape[0], ny // fy, fy, nx // fx, fx).mean(axis=(2, 4))
+        sub = np.stack([block_mean(c, fy, fx) for c in sub])
 
     rgb = composite(sub, item.get("channels") or [], item.get("blend", "add"),
                     bool(item.get("invert", False)), item.get("background", "#000000"))
@@ -201,6 +215,11 @@ def _panel_pixels(item: dict, mm_per_unit: float, dpi: int, allow_upsample: bool
     return px_w, px_h
 
 
+def _gradient(item: dict) -> Image.Image:
+    """A color bar's strip: one pixel wide, `colors` ([r, g, b] rows) top to bottom."""
+    return Image.fromarray(np.array(item.get("colors") or [[0, 0, 0]], np.uint8)[:, None, :], mode="RGB")
+
+
 def build_svg(plan: dict) -> str:
     width = float(plan.get("width", 1000))
     height = float(plan.get("height", 1000))
@@ -227,14 +246,33 @@ def build_svg(plan: dict) -> str:
     if bg and bg.lower() not in ("none", "transparent"):
         parts.append(f'<rect x="0" y="0" width="{_fmt(width)}" height="{_fmt(height)}" fill="{sax.escape(bg)}"/>')
 
-    for n, item in enumerate(plan.get("items", [])):
+    def panel_uri(item):
+        img = render_panel(item, *_panel_pixels(item, mm_per_unit, dpi, allow_upsample))
+        return None if img is None else _png_data_uri(img)
+
+    # Every panel at once: the PNG encoder and OpenCV run outside the GIL, and the
+    # bytes are the same as one at a time.
+    items = plan.get("items", [])
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as pool:
+        uris = dict(zip([n for n, it in enumerate(items) if it.get("type") == "panel"],
+                        pool.map(panel_uri, [it for it in items if it.get("type") == "panel"])))
+
+    clips: Dict[tuple, str] = {}
+    for n, item in enumerate(items):
         kind = item.get("type")
+        # an item may carry `clip` {x, y, w, h}: drawn only inside that box (marks on a panel)
+        clip = item.get("clip") if kind != "panel" else None
+        if clip:
+            ck = tuple(_fmt(clip[k]) for k in ("x", "y", "w", "h"))
+            if ck not in clips:
+                clips[ck] = f"clip{len(clips)}"
+                parts.append(f'<clipPath id="{clips[ck]}"><rect x="{ck[0]}" y="{ck[1]}" '
+                             f'width="{ck[2]}" height="{ck[3]}"/></clipPath>')
+            parts.append(f'<g clip-path="url(#{clips[ck]})">')
         if kind == "panel":
-            px_w, px_h = _panel_pixels(item, mm_per_unit, dpi, allow_upsample)
-            img = render_panel(item, px_w, px_h)
-            if img is None:
+            uri = uris[n]
+            if uri is None:
                 continue
-            uri = _png_data_uri(img)
             label = sax.escape(str(item.get("id", f"panel{n}")))
             parts.append(
                 f'<image id="{label}" x="{_fmt(item["x"])}" y="{_fmt(item["y"])}" '
@@ -242,6 +280,11 @@ def build_svg(plan: dict) -> str:
                 f'preserveAspectRatio="none" image-rendering="optimizeQuality" '
                 f'xlink:href="{uri}"/>'
             )
+        elif kind == "gradient":
+            parts.append(
+                f'<image x="{_fmt(item["x"])}" y="{_fmt(item["y"])}" width="{_fmt(item["w"])}" '
+                f'height="{_fmt(item["h"])}" preserveAspectRatio="none" '
+                f'xlink:href="{_png_data_uri(_gradient(item))}"/>')
         elif kind == "rect":
             fill = item.get("fill") or "none"
             stroke = item.get("stroke") or "none"
@@ -290,6 +333,19 @@ def build_svg(plan: dict) -> str:
                 + f'dominant-baseline="{sax.escape(str(baseline))}" '
                 f'xml:space="preserve">{sax.escape(str(item.get("text", "")))}</text>'
             )
+        elif kind in ("poly", "ellipse"):
+            paint = (f'fill="{sax.escape(str(item.get("fill") or "none"))}" '
+                     f'stroke="{sax.escape(str(item.get("stroke") or "none"))}" '
+                     f'stroke-width="{_fmt(item.get("stroke_width", 1))}" stroke-linejoin="round"{_dash(item)}')
+            if kind == "poly":
+                pts = " ".join(f"{_fmt(x)},{_fmt(y)}" for x, y in item.get("points", []))
+                tag = "polygon" if item.get("closed") else "polyline"
+                parts.append(f'<{tag} points="{pts}" {paint}/>')
+            else:
+                parts.append(f'<ellipse cx="{_fmt(item["cx"])}" cy="{_fmt(item["cy"])}" '
+                             f'rx="{_fmt(item["rx"])}" ry="{_fmt(item["ry"])}" {paint}/>')
+        if clip:
+            parts.append("</g>")
     parts.append("</svg>")
     return "\n".join(parts)
 
@@ -331,6 +387,20 @@ def _load_font(family: str, size: int, weight: str, italic: bool) -> ImageFont.F
     return font
 
 
+def _shifted(item: dict, dx: float, dy: float) -> dict:
+    """The item moved by (dx, dy), its clip dropped: drawn on a layer cut to the clip."""
+    it = dict(item, clip=None)
+    for k in ("x", "x1", "x2", "cx"):
+        if k in it:
+            it[k] = float(it[k]) + dx
+    for k in ("y", "y1", "y2", "cy"):
+        if k in it:
+            it[k] = float(it[k]) + dy
+    if "points" in it:
+        it["points"] = [[float(x) + dx, float(y) + dy] for x, y in it["points"]]
+    return it
+
+
 def build_raster(plan: dict, scale: Optional[float] = None) -> Image.Image:
     width = float(plan.get("width", 1000))
     height = float(plan.get("height", 1000))
@@ -349,6 +419,14 @@ def build_raster(plan: dict, scale: Optional[float] = None) -> Image.Image:
 
     for item in plan.get("items", []):
         kind = item.get("type")
+        clip = item.get("clip") if kind != "panel" else None
+        if clip:
+            x0, y0 = float(clip["x"]), float(clip["y"])
+            layer = build_raster({"width": clip["w"], "height": clip["h"], "background": "none",
+                                  "font_family": plan.get("font_family", "Arial"),
+                                  "items": [_shifted(item, -x0, -y0)]}, scale)
+            canvas.alpha_composite(layer, (max(0, int(round(x0 * scale))), max(0, int(round(y0 * scale)))))
+            continue
         if kind == "panel":
             px_w = max(1, int(round(float(item["w"]) * scale)))
             px_h = max(1, int(round(float(item["h"]) * scale)))
@@ -357,6 +435,12 @@ def build_raster(plan: dict, scale: Optional[float] = None) -> Image.Image:
                 continue
             canvas.paste(img, (int(round(float(item["x"]) * scale)),
                                int(round(float(item["y"]) * scale))))
+        elif kind == "gradient":
+            # stretched with smoothing, as the canvas and an SVG viewer draw the strip
+            canvas.paste(_gradient(item).resize((max(1, int(round(float(item["w"]) * scale))),
+                                                 max(1, int(round(float(item["h"]) * scale)))),
+                                                Image.BILINEAR),
+                         (int(round(float(item["x"]) * scale)), int(round(float(item["y"]) * scale))))
         elif kind == "rect":
             x0 = float(item["x"]) * scale
             y0 = float(item["y"]) * scale
@@ -392,10 +476,33 @@ def build_raster(plan: dict, scale: Optional[float] = None) -> Image.Image:
             if not rot:
                 draw.text(xy, text, font=font, fill=color, anchor=ax + ay, **kw)
             else:
-                tmp = Image.new("RGBA", (max(8, size * (len(text) + 2)), size * 3), (0, 0, 0, 0))
+                # the anchor point sits at the middle, so a start/end or baseline anchor
+                # turns about the same point the preview and the SVG turn about
+                tmp = Image.new("RGBA", (max(16, 2 * size * (len(text) + 2)), size * 4), (0, 0, 0, 0))
                 td = ImageDraw.Draw(tmp)
-                td.text((tmp.width / 2, tmp.height / 2), text, font=font, fill=color, anchor="mm", **kw)
+                td.text((tmp.width / 2, tmp.height / 2), text, font=font, fill=color, anchor=ax + ay, **kw)
                 tmp = tmp.rotate(-rot, expand=True, resample=Image.BICUBIC)
                 canvas.alpha_composite(tmp, (int(xy[0] - tmp.width / 2), int(xy[1] - tmp.height / 2)))
+        elif kind == "poly":
+            pts = [(float(x) * scale, float(y) * scale) for x, y in item.get("points", [])]
+            fill, stroke = item.get("fill"), item.get("stroke")
+            if len(pts) > 2 and item.get("closed") and fill and fill != "none":
+                draw.polygon(pts, fill=hex_to_rgb255(fill) + (255,))
+            if len(pts) > 1 and stroke and stroke != "none" and float(item.get("stroke_width", 1)) > 0:
+                # a line through the points is centered on them, as the SVG stroke is
+                draw.line(pts + pts[:1] if item.get("closed") else pts,
+                          fill=hex_to_rgb255(stroke) + (255,), joint="curve",
+                          width=max(1, int(round(float(item.get("stroke_width", 1)) * scale))))
+        elif kind == "ellipse":
+            ex, ey = float(item["cx"]) * scale, float(item["cy"]) * scale
+            rx, ry = abs(float(item["rx"])) * scale, abs(float(item["ry"])) * scale
+            fill, stroke = item.get("fill"), item.get("stroke")
+            if fill and fill != "none":
+                draw.ellipse([ex - rx, ey - ry, ex + rx, ey + ry], fill=hex_to_rgb255(fill) + (255,))
+            sw = float(item.get("stroke_width", 1)) * scale
+            if stroke and stroke != "none" and sw > 0:
+                h = sw / 2   # PIL strokes inward: grow the box so the stroke centers on the path
+                draw.ellipse([ex - rx - h, ey - ry - h, ex + rx + h, ey + ry + h],
+                             outline=hex_to_rgb255(stroke) + (255,), width=max(1, int(round(sw))))
 
     return canvas if transparent else canvas.convert("RGB")

@@ -11,6 +11,7 @@ matplotlib>=3.7        # labkit's shared plotting style
 numpy>=2.1,<3
 pillow>=10.0,<13       # 13 drops Image.fromarray(mode=), used by selftest.py
 scipy>=1.15,<2
+opencv-python>=4.8,<6  # block means for previews and export, 20x numpy on a 16k plane
 bioio>=3.5             # the maintained successor to aicsimageio, same API
 bioio-czi>=3.0         # .czi
 bioio-tifffile>=1.3    # .tif and .lsm

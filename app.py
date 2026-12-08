@@ -11,12 +11,13 @@ import os
 import sys
 import traceback
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from threading import Thread, Timer
 
 import numpy as np
 from flask import Flask, Response, jsonify, request, send_file, send_from_directory
 
-from imgio import STORE, SUPPORTED_EXT, warm as warm_readers
+from imgio import STORE, SUPPORTED_EXT, block_mean, warm as warm_readers
 from labkit import board as LKBoard
 from labkit import browse as LKB
 import render as R
@@ -77,13 +78,26 @@ def open_images():
     z_index = int(body.get("z_index", 0))
     scene = int(body.get("scene", 0))
 
-    out, errors = [], []
-    for p in paths:
+    # A path may also be {"path", "t", "z_mode", "z_index", "scene", "derive"}: one
+    # file at several time points or z slices, each its own image; derive
+    # {"kind": "ortho", "axis": "xz"|"yz", "at": row/column or "max"} makes it an
+    # orthogonal view of the z-stack.  `req` says which entry
+    # of the request an image answers, as failures drop out of the list.
+    def one(p):
+        q = p if isinstance(p, dict) else {"path": p}
         try:
-            meta = STORE.load(p, t=t, z_mode=z_mode, z_index=z_index, scene=scene)
-            out.append(meta.to_dict())
+            return STORE.load(q["path"], t=int(q.get("t", t)), z_mode=q.get("z_mode", z_mode),
+                              z_index=int(q.get("z_index", z_index)),
+                              scene=int(q.get("scene", scene)), derive=q.get("derive")).to_dict(), None
         except Exception as exc:
-            errors.append({"path": p, "error": f"{type(exc).__name__}: {exc}"})
+            return None, {"path": q.get("path"), "error": f"{type(exc).__name__}: {exc}"}
+
+    # The readers decode outside the GIL: four files at once open in half the time
+    # (measured 40 CZIs: 0.62 s -> 0.28 s; more threads gained nothing).
+    with ThreadPoolExecutor(4) as pool:
+        got = list(pool.map(one, paths))
+    out = [dict(m, req=i) for i, (m, _) in enumerate(got) if m]
+    errors = [e for _, e in got if e]
     return jsonify({"images": out, "errors": errors, "cache": STORE.stats()})
 
 
@@ -121,11 +135,14 @@ def plane(image_id: str, channel: int):
     factor = 1
     while max(h // factor, w // factor) > max_size:
         factor += 1
-    if factor > 1:
-        ny = (h // factor) * factor
-        nx = (w // factor) * factor
-        p = p[:ny, :nx].reshape(ny // factor, factor, nx // factor, factor).mean(axis=(1, 3))
-        p = p.astype(np.uint16)
+    op = request.args.get("op")
+    if factor > 1 and op in ("max", "min"):
+        # show clipped: the extreme of each block, so a lone clipped pixel survives
+        ny, nx = (h // factor) * factor, (w // factor) * factor
+        v = p[:ny, :nx].reshape(ny // factor, factor, nx // factor, factor)
+        p = v.max(axis=(1, 3)) if op == "max" else v.min(axis=(1, 3))
+    elif factor > 1:
+        p = block_mean(p, factor, factor)
     p = np.ascontiguousarray(p, dtype="<u2")
     resp = Response(p.tobytes(), mimetype="application/octet-stream")
     resp.headers["X-Width"] = str(p.shape[1])
@@ -135,6 +152,33 @@ def plane(image_id: str, channel: int):
     resp.headers["X-Source-Height"] = str(h)
     resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+@app.route("/api/image/<image_id>/profile", methods=["POST"])
+def profile(image_id: str):
+    """Full-resolution values along a line {x1, y1, x2, y2} in source px of the
+    turned image (the crop's frame), n samples, bilinear; 0 off the image."""
+    from scipy.ndimage import map_coordinates
+    b = request.get_json(force=True) or {}
+    data = STORE.array(image_id, float(b.get("rotation", 0) or 0))
+    if data is None:
+        return jsonify({"error": "image not loaded"}), 404
+    x1, y1, x2, y2 = (float(b[k]) for k in ("x1", "y1", "x2", "y2"))
+    length = float(np.hypot(x2 - x1, y2 - y1))
+    n = max(2, min(int(b.get("n") or np.ceil(length) + 1), 8192))
+    t = np.linspace(0.0, 1.0, n)
+    xs, ys = x1 + (x2 - x1) * t, y1 + (y2 - y1) * t
+    # pixel i spans [i, i + 1) in source px, so its center -- its sample -- is i + 0.5
+    coords = np.vstack([ys - 0.5, xs - 0.5])
+    off = (xs < 0) | (ys < 0) | (xs > data.shape[2]) | (ys > data.shape[1])
+    values = []
+    for c in range(data.shape[0]):
+        v = map_coordinates(data[c], coords, order=1, mode="nearest", output=np.float64)
+        v[off] = 0.0
+        values.append(np.round(v, 3).tolist())
+    px = b.get("pixel_size") or STORE.get(image_id).meta.pixel_size_um
+    return jsonify({"distance": np.round(t * length * (px or 1.0), 6).tolist(),
+                    "unit": "µm" if px else "px", "values": values})
 
 
 # --------------------------------------------------------------------------
@@ -154,6 +198,16 @@ def _safe_name(name: str, ext: str) -> str:
     if not name.lower().endswith("." + ext):
         name += "." + ext
     return name
+
+
+def _write_report(dest, body):
+    """The page's adjustments report, as <figure name>.adjustments.txt beside the figure."""
+    if not body.get("report"):
+        return None
+    path = os.path.splitext(dest)[0] + ".adjustments.txt"
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(str(body["report"]))
+    return path
 
 
 @app.route("/api/export", methods=["POST"])
@@ -193,7 +247,7 @@ def export():
         dest = os.path.join(out_dir, filename)
         with open(dest, "wb") as fh:
             fh.write(payload)
-        return jsonify({"saved": dest, "bytes": len(payload)})
+        return jsonify({"saved": dest, "bytes": len(payload), "report": _write_report(dest, body)})
 
     return send_file(io.BytesIO(payload), mimetype=mimetype,
                      as_attachment=True, download_name=filename)
@@ -232,6 +286,7 @@ def export_batch():
             with open(dest, "wb") as fh:
                 fh.write(payload)
             written.append(dest)
+            _write_report(dest, job)
         except Exception as exc:
             errors.append({"filename": job.get("filename"), "error": f"{type(exc).__name__}: {exc}"})
     return jsonify({"written": written, "errors": errors, "out_dir": out_dir})

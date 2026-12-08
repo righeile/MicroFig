@@ -113,6 +113,26 @@ photon data (`.sdt`, `.ptu`) and OME-Zarr.
 | **Select** (`v`) | move a zoom ROI, resize it by its corner handles, or drag inside a zoom panel to slide the cut-out over the image; drag anywhere else pans the crop |
 | **Crop** (`c`) | rubber-band a new crop (hold <kbd>shift</kbd> for square) |
 | **Inset ROI** (`i`) | rubber-band a new zoom cut-out |
+| **Annotate** (`a`) | draw a mark: an arrow from press to head, a box or ellipse by rubber band, an asterisk or text at the click |
+| **Profile** (`p`) | drag a line on an overview panel; its intensities are plotted beside the image |
+
+**Marks** (Labels tab) picks the kind -- arrow, arrowhead, asterisk, text, box, ellipse -- with
+its color, width, size and text. A mark belongs to its image, in the same pixels the crop
+uses, so it shows on every panel of that image that holds its spot (channels, merge and
+cut-outs; untick *in cut-outs* to keep it on the overview), is clipped at the panel edge,
+and keeps its width and size in figure units at any zoom. With Select, click a mark to
+move it; <kbd>Delete</kbd> removes it and the Marks controls edit it. Marks are undone,
+saved with the session and drawn by every export.
+
+**Profiles** (Layout tab). A line drawn with the Profile tool belongs to its image, in the
+pixels the crop uses, and shows on its overview panels with a tick across each end. The
+image's block gets one more cell at the end of its first row (the bottom of its column in
+*images as columns*), 1.4:1, plotting every visible channel along the line in its color
+(a color scale at 70 %), *normalize*d 0..1 per channel or raw, distance in µm when the pixel
+size is known. The values are read at full resolution by the server, bilinear, one sample
+per pixel. With Select, drag an end or the line; <kbd>Delete</kbd> removes it. *Download
+profile CSV* writes the active image's distance and one column per channel. Undone, saved
+with the session, drawn by every export.
 
 Double-click a panel to reset its crop to the full frame. `f` fits the figure to the window.
 
@@ -152,6 +172,14 @@ label placement, even *Clear all*, which comes back with its images and their se
 intact. A slider drag lands as one step rather than one per pixel. Zoom and the guide
 overlay are view settings and are deliberately not recorded.
 
+**show clipped** (beside *guides*) paints the preview red wherever a channel is at or
+above its white point, and blue wherever every channel of the panel is below its
+black point (a black point of 0 clips nothing). It is a view setting like the guides: never exported, not undone, not in
+presets or sessions. It reads max- and min-reduced copies of the plane -- fetched from
+the server too when an image is larger than the preview size -- so a single clipped
+pixel still shows rather than being averaged away. It goes
+by the white point itself, so with *gain* above 1 the display saturates before the red starts.
+
 ## Channel scope and grayscale cut-outs
 
 The usual figure idiom is a colored merge with grayscale single-channel zooms, and
@@ -164,6 +192,22 @@ nuclei shown only in the overview. Two controls give you that:
 - **Single-channel panels → draw lone channels in** (Channels tab): *their own color*,
   *gray — cut-outs only*, or *gray — everywhere*. Merges are never affected; only panels
   showing exactly one channel. The gray is a color picker, so off-white also works.
+
+### Color scales and the color bar
+
+The select beside a channel's color swaps the color for a color scale -- *gray*,
+*fire* (ImageJ's), *viridis*, *magma*, *inferno*, *cividis*. The levels map a pixel to
+0..1 as before and that picks one of the scale's 256 rows. The tables live once, in
+`static/luts.json`, read by the browser and by `render.py` alike (the matplotlib maps
+sampled at 256, fire interpolated from ImageJ's 32 points). *Draw lone channels in gray*
+leaves a color-scale channel alone: it already is a one-channel picture. Channel titles
+of a color-scale channel take the title color. A palette button puts colors back.
+A preset whose channel has no scale puts its color back too.
+
+**Color bar** (Labels tab) draws a strip right of the figure, beside its first panel,
+for the first color-scale channel (or the one picked, on the image it was picked on), with ticks at the black and white
+points and an optional title; the figure grows to the right to hold it. The strip is the
+channel's own colors through its gamma and gain, and the tick labels drag like any label.
 
 ### Color presets
 
@@ -192,6 +236,13 @@ lightened "blue".
 column, and it applies to every template above except *images as columns*. So
 `merge + stacked insets` with *cells per row* = 2 gives a two-across figure where each
 cell is a merge plus its own stack of zooms.
+
+**Same scale across images** (Layout tab, off by default) gives every overview panel the
+same µm per figure unit, so images taken with different objectives or cropped to
+different sizes show at one magnification. The image with the largest physical crop
+height keeps the panel height and the others shrink inside their slot, so nothing grows.
+Cut-outs share a second µm per unit of their own, set the same way by the largest one.
+An image with no pixel size stays full size, and the status line names it.
 
 ## Zoom cut-outs and scale
 
@@ -236,7 +287,50 @@ a complete multi-panel figure. Beyond that:
   differs; leave it off to force one common setting across the figure — which is what
   you want when panels are compared to each other.
 - **Batch export** (Export tab) renders the current template *separately for every
-  image* and writes one file each, named after the source image.
+  image* and writes one file each, named after the source image. With *same scale* on,
+  the files keep one µm per mm: the widest gets the export width, the rest their share.
+
+### Time and z montages
+
+**Expand to frames** (left panel, under Source) turns the active image into one image
+per frame of its file -- time points or z slices, *from* to *to* (blank is the last one)
+in steps of *step* -- each keeping the crop, cut-outs and levels, and labeled with its
+time stamp. *Images as columns*, or *cells per row*, then lays them out as a montage.
+The stamp is the frame index times the file's frame interval (`0 s`, `30 s`, `1:30 min`),
+or the depth from the z step (`1.5 µm`); a file that records neither gets `t = 3` or
+`z = 3`. The interval is read from CZI, ND2, LIF and SlideBook through bioio, and from
+a TIFF's ImageJ `finterval` (in its `tunit`) or its OME planes' `DeltaT` (in their
+`DeltaTUnit`, Micro-Manager). A frame stamps the axis it was expanded along, so a time
+frame expanded again in z reads its depth. **Time stamp in the panel** (Labels tab) also
+draws it in the top-left corner of the frame's overview panels, below an inside title, an
+inside-top row label or a top-left scale bar, in the scale bar caption's color, size and
+halo; drag it like any label.
+
+A frame keeps its own time point (or z slice) through *Reload*, sessions and undo; the
+rest of its source -- the z projection of a time frame, the scene -- still follows the
+global Source controls, as every other image does.
+
+### Orthogonal views
+
+**Add XZ / YZ views** (under Source) adds two images after the active one: its z-stack
+cut along X at the crop center's row (XZ, z down the rows) and along Y at its column
+(YZ), or the max across with *Orthogonal at: max projection*. Z is stretched to the
+xy pixel size from the file's z step, so the views are to scale and take the image's
+scale bar; a file without a z step or pixel size keeps one row per slice and the status
+line says so. They are images like any other (levels, crops, layouts), and the cut
+(`src.derive`) is re-read by *Reload*, undo and sessions. A file with one z plane is
+refused. The server reads the whole stack of the time point for it.
+
+### Ratio images
+
+**Add ratio image** (under Source) adds one image after the active one: channel A over
+channel B, each less its background (*bg A*, *bg B*), and 0 -- black -- wherever either,
+less its background, is below *min*. It is made from the planes as read, so it follows
+the z projection and the time point. The server stores the ratio x 1000 as 16-bit
+(above 65.5 it clips), and the black and white points, the range under the histogram and
+the color bar ticks show the ratio itself. It starts in *fire* and always keeps its own
+levels, whether *per-image levels* is on or not. The recipe (`src.derive`) is re-read by
+*Reload*, undo and sessions.
 
 ### Design one cell, then repeat it
 
@@ -276,6 +370,15 @@ Rasters are never upsampled past the native pixels of the source region unless y
 tick *allow upsampling* — a 220 px cut-out is embedded as 220 px rather than blown up
 to 300 dpi, which keeps the file honest and small.
 
+**Adjustments report** (Export tab) downloads `<file name>.adjustments.txt`: for each
+image in figure order its file, scene, time point, z projection or slice, any derived
+recipe (orthogonal view, ratio), pixel size and where it came from, crop, rotation,
+cut-outs with their magnification, marks and profile line, and per channel its color or
+color scale, black and white points (ratio images in ratio units), gamma, gain and
+scopes; then the figure-wide settings and a methods paragraph that flags every gamma,
+every clipping gain, invert, and channels whose levels differ between images. A folder
+export writes it beside the figure, and a batch export one beside each file.
+
 **Server render check** (Export tab) re-renders the figure through the export code
 path and shows the result, so you can confirm the preview and the file agree.
 
@@ -312,7 +415,7 @@ static/      index.html, app.css, app.js  (no build step, no CDN)
 selftest.py  runs the browser's own compositor against render.py's
 ```
 
-Decoded stacks are cached in memory up to ~3.5 GB and evicted least-recently-used.
+Decoded stacks are cached in memory up to a quarter of RAM (at least 3.5 GB) and evicted least-recently-used.
 Preview planes are sent as raw 16-bit and composited in the browser, so moving a
 slider re-renders every panel of the figure without touching the server.
 
